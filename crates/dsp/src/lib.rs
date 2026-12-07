@@ -8,7 +8,7 @@ pub mod types;
 pub use comp::{AnalogMode, CompMode, OptoCompressor, comp_gain_knob_to_db};
 pub use engine::{
     ANALYZER_TARGET_NONE, AudioAsset, Clip, Engine, MASTER_TARGET_ID, MAX_ASSETS, MAX_BLOCK_SIZE,
-    MAX_TRACKS, Track,
+    MAX_TRACKS, MONITOR_TRACK_NONE, Track,
 };
 pub use eq::{EQ_SUBBLOCK, EqBand, EqFilterType, EqSlope, MAX_EQ_BANDS, ParametricEq};
 pub use fft::{
@@ -155,6 +155,27 @@ mod tests {
             for (&l, &r) in out_l.iter().zip(out_r.iter()) {
                 assert!(l.is_finite() && r.is_finite());
             }
+        }
+
+        // Live input monitoring both while playing and while paused must stay zero-alloc.
+        let mut in_l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut in_r = [0.0_f32; MAX_BLOCK_SIZE];
+        for i in 0..MAX_BLOCK_SIZE {
+            let s = (TAU * 440.0 * (i as f32) / 48_000.0).sin() * 0.25;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        engine.set_monitor_track(Some(0));
+        engine.process_block_with_input(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!(out_l.iter().any(|&v| v.abs() > 1e-4));
+
+        engine.set_playing(false);
+        let paused_pos = engine.playhead();
+        engine.process_block_with_input(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert_eq!(engine.playhead(), paused_pos);
+        assert!(out_l.iter().any(|&v| v.abs() > 1e-4));
+        for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+            assert!(l.is_finite() && r.is_finite());
         }
 
         TRACKING.with(|t| t.set(false));

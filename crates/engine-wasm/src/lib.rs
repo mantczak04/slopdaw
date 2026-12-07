@@ -1,7 +1,8 @@
 use core::cell::UnsafeCell;
 use slopdaw_dsp::{
     ANALYZER_TARGET_NONE, AnalogMode, AnalyzerTarget, Clip, CompMode, Db, Engine, EqFilterType,
-    EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, SPECTRUM_BINS, Samples,
+    EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, MONITOR_TRACK_NONE, Pan,
+    SPECTRUM_BINS, Samples,
 };
 
 pub const TELEMETRY_HEADER: usize = 7;
@@ -15,6 +16,8 @@ pub const TELEMETRY_LEN: usize =
 
 struct WasmState {
     engine: Option<Engine>,
+    in_l: [f32; MAX_BLOCK_SIZE],
+    in_r: [f32; MAX_BLOCK_SIZE],
     out_l: [f32; MAX_BLOCK_SIZE],
     out_r: [f32; MAX_BLOCK_SIZE],
     telemetry: [f32; TELEMETRY_LEN],
@@ -28,6 +31,8 @@ unsafe impl Sync for GlobalState {}
 
 static STATE: GlobalState = GlobalState(UnsafeCell::new(WasmState {
     engine: None,
+    in_l: [0.0; MAX_BLOCK_SIZE],
+    in_r: [0.0; MAX_BLOCK_SIZE],
     out_l: [0.0; MAX_BLOCK_SIZE],
     out_r: [0.0; MAX_BLOCK_SIZE],
     telemetry: [0.0; TELEMETRY_LEN],
@@ -53,9 +58,21 @@ pub extern "C" fn engine_abi_version() -> u32 {
 pub extern "C" fn engine_init(sample_rate: f32) {
     let s = state_mut();
     s.engine = Some(Engine::new(sample_rate));
+    s.in_l.fill(0.0);
+    s.in_r.fill(0.0);
     s.out_l.fill(0.0);
     s.out_r.fill(0.0);
     s.telemetry.fill(0.0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_in_l_ptr() -> *mut f32 {
+    state_mut().in_l.as_mut_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_in_r_ptr() -> *mut f32 {
+    state_mut().in_r.as_mut_ptr()
 }
 
 #[unsafe(no_mangle)]
@@ -344,6 +361,18 @@ pub extern "C" fn engine_set_fx_order(target_id: u32, comp_before_eq: u32) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_monitor_track(track_id: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        let target = if track_id == MONITOR_TRACK_NONE || (track_id as usize) >= MAX_TRACKS {
+            None
+        } else {
+            Some(track_id as usize)
+        };
+        engine.set_monitor_track(target);
+    }
+}
+
 /// Real-time audio render entrypoint (zero allocations).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_process(num_samples: usize) {
@@ -355,7 +384,12 @@ pub extern "C" fn engine_process(num_samples: usize) {
         return;
     };
 
-    engine.process_block(&mut s.out_l[..n], &mut s.out_r[..n]);
+    engine.process_block_with_input(
+        &s.in_l[..n],
+        &s.in_r[..n],
+        &mut s.out_l[..n],
+        &mut s.out_r[..n],
+    );
 
     // Write flat telemetry snapshot (exact 48-bit sample playhead via two 24-bit f32 parts).
     let pos = engine.playhead().0;

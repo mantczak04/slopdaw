@@ -7,7 +7,7 @@ WASM `cdylib` exposing the raw `extern "C"` ABI for `slopdaw-dsp`.
 - Zero `wasm-bindgen` on the audio hot path; operates directly over WASM linear memory pointers.
 
 ## Entry Points
-- `src/lib.rs` — exported `extern "C"` functions (`engine_init`, `engine_process`, transport/track/clip/asset/EQ/comp/FX-order/analyzer setters, `engine_out_l_ptr`, `engine_out_r_ptr`, `engine_telemetry_ptr`).
+- `src/lib.rs` — exported `extern "C"` functions (`engine_init`, `engine_process`, transport/track/clip/asset/EQ/comp/FX-order/monitor/analyzer setters, `engine_in_l_ptr`, `engine_in_r_ptr`, `engine_out_l_ptr`, `engine_out_r_ptr`, `engine_telemetry_ptr`).
 
 ## Commands
 - `cargo build -p engine-wasm --target wasm32-unknown-unknown --release`

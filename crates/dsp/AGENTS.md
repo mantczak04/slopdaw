@@ -13,7 +13,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - `src/eq.rs` — 8-band zero-alloc Cytomic TPT SVF `ParametricEq` (12/24 dB/oct cuts, Bell, Shelves, Notch, BandPass).
 - `src/fft.rs` — zero-alloc 2048-pt radix-2 FFT Pre/Post `SpectrumAnalyzer` (`128` log bins, `20 Hz..20 kHz`).
 - `src/simd.rs` — WASM SIMD128 + scalar kernels (`mix_add_gain`, `apply_gain_ramp`, `peak_and_sum_sq`).
-- `src/engine.rs` — `Engine`, `Track`, `Clip`, `AudioAsset`, `MASTER_TARGET_ID`.
+- `src/engine.rs` — `Engine`, `Track`, `Clip`, `AudioAsset`, `MASTER_TARGET_ID`, `MONITOR_TRACK_NONE`, `process_block_with_input`.
 
 ## Commands
 - `cargo clippy -p slopdaw-dsp --all-targets -- -D warnings`

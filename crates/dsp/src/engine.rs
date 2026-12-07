@@ -9,6 +9,7 @@ use crate::types::{Db, Hz, LinearGain, Pan, Samples};
 pub const MAX_TRACKS: usize = 32;
 pub const MASTER_TARGET_ID: usize = MAX_TRACKS;
 pub const ANALYZER_TARGET_NONE: u32 = 0xFFFF;
+pub const MONITOR_TRACK_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
@@ -107,6 +108,7 @@ pub struct Engine {
     pub master_rms_l: f32,
     pub master_rms_r: f32,
     pub tracks: Vec<Track>,
+    monitor_track: Option<usize>,
     pub master_eq: ParametricEq,
     pub master_comp: OptoCompressor,
     pub master_comp_before_eq: bool,
@@ -146,6 +148,7 @@ impl Engine {
             master_rms_l: 0.0,
             master_rms_r: 0.0,
             tracks,
+            monitor_track: None,
             master_eq: ParametricEq::new(),
             master_comp: OptoCompressor::new(sr),
             master_comp_before_eq: false,
@@ -216,8 +219,15 @@ impl Engine {
                 track.eq = ParametricEq::new();
                 track.comp = OptoCompressor::new(self.sample_rate);
                 track.comp_before_eq = false;
+                if self.monitor_track == Some(track_id) {
+                    self.monitor_track = None;
+                }
             }
         }
+    }
+
+    pub fn set_monitor_track(&mut self, track_id: Option<usize>) {
+        self.monitor_track = track_id.filter(|&id| id < MAX_TRACKS);
     }
 
     fn eq_mut(&mut self, target_id: usize) -> Option<&mut ParametricEq> {
@@ -361,8 +371,20 @@ impl Engine {
         }
     }
 
-    /// Real-time audio render callback. Zero heap allocations, zero locks.
+    /// Real-time audio render callback (no live input). Zero heap allocations, zero locks.
     pub fn process_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        self.process_block_with_input(&[], &[], out_l, out_r);
+    }
+
+    /// Real-time audio render callback with optional live stereo mic input monitoring.
+    /// Zero heap allocations, zero locks.
+    pub fn process_block_with_input(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
         let n = out_l.len().min(out_r.len()).min(MAX_BLOCK_SIZE);
         if n == 0 {
             return;
@@ -370,7 +392,39 @@ impl Engine {
         out_l[..n].fill(0.0);
         out_r[..n].fill(0.0);
 
+        let has_live_input = in_l.len() >= n && in_r.len() >= n;
+
         if !self.playing {
+            if has_live_input
+                && let Some(mon_idx) = self.monitor_track
+                && self.tracks.get(mon_idx).is_some_and(|t| t.active)
+            {
+                let any_solo = self.tracks.iter().any(|t| t.active && t.solo);
+                let is_inspected = self.analyzer.target() == AnalyzerTarget::Track(mon_idx);
+                for (idx, track) in self.tracks.iter_mut().enumerate() {
+                    if idx != mon_idx {
+                        track.decay_meters();
+                        track.comp.decay_meters();
+                    }
+                }
+                self.scratch_l[..n].copy_from_slice(&in_l[..n]);
+                self.scratch_r[..n].copy_from_slice(&in_r[..n]);
+                Self::process_track_fx_and_mix(
+                    &mut self.tracks[mon_idx],
+                    &mut self.scratch_l[..n],
+                    &mut self.scratch_r[..n],
+                    &mut out_l[..n],
+                    &mut out_r[..n],
+                    self.sample_rate,
+                    is_inspected,
+                    &mut self.analyzer,
+                    any_solo,
+                    true,
+                );
+                self.finish_master_block(&mut out_l[..n], &mut out_r[..n]);
+                return;
+            }
+
             for track in &mut self.tracks {
                 track.decay_meters();
                 track.comp.decay_meters();
@@ -398,7 +452,18 @@ impl Engine {
                 remaining
             };
 
+            let (sub_in_l, sub_in_r) = if has_live_input {
+                (
+                    &in_l[rendered..rendered + chunk],
+                    &in_r[rendered..rendered + chunk],
+                )
+            } else {
+                (&[][..], &[][..])
+            };
+
             self.render_subblock(
+                sub_in_l,
+                sub_in_r,
                 &mut out_l[rendered..rendered + chunk],
                 &mut out_r[rendered..rendered + chunk],
             );
@@ -414,30 +479,118 @@ impl Engine {
             rendered += chunk;
         }
 
+        self.finish_master_block(&mut out_l[..n], &mut out_r[..n]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_track_fx_and_mix(
+        track: &mut Track,
+        scratch_l: &mut [f32],
+        scratch_r: &mut [f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        sample_rate: f32,
+        is_inspected: bool,
+        analyzer: &mut SpectrumAnalyzer,
+        any_solo: bool,
+        mut has_signal: bool,
+    ) {
+        let n = scratch_l.len();
+        let inv_n = 1.0 / (n as f32);
+        let audible = if any_solo { track.solo } else { !track.muted };
+        let (pan_l, pan_r) = track.pan.stereo_gains();
+        let target_l = if audible {
+            track.gain_target.0 * pan_l
+        } else {
+            0.0
+        };
+        let target_r = if audible {
+            track.gain_target.0 * pan_r
+        } else {
+            0.0
+        };
+
+        let run_eq = track.eq.is_processing() && (has_signal || track.eq.has_tail());
+        let run_comp = track.comp.is_processing() && (has_signal || track.comp.has_tail());
+
+        if track.comp_before_eq {
+            if run_comp {
+                track.comp.process_block(scratch_l, scratch_r, sample_rate);
+                has_signal = true;
+            } else {
+                track.comp.decay_meters();
+            }
+        }
+
+        if is_inspected {
+            analyzer.push_pre(scratch_l, scratch_r);
+        }
+        if run_eq {
+            track.eq.process_block(scratch_l, scratch_r, sample_rate);
+            has_signal = true;
+        }
+        if is_inspected {
+            analyzer.push_post(scratch_l, scratch_r);
+        }
+
+        if !track.comp_before_eq {
+            if run_comp {
+                track.comp.process_block(scratch_l, scratch_r, sample_rate);
+                has_signal = true;
+            } else {
+                track.comp.decay_meters();
+            }
+        }
+
+        let next_l = track.gain_l_smooth + (target_l - track.gain_l_smooth) * 0.35;
+        let next_r = track.gain_r_smooth + (target_r - track.gain_r_smooth) * 0.35;
+
+        if has_signal {
+            apply_gain_ramp(scratch_l, track.gain_l_smooth, next_l);
+            apply_gain_ramp(scratch_r, track.gain_r_smooth, next_r);
+
+            let (pl, sql) = peak_and_sum_sq(scratch_l);
+            let (pr, sqr) = peak_and_sum_sq(scratch_r);
+            track.peak_l = pl.max(track.peak_l * 0.85);
+            track.peak_r = pr.max(track.peak_r * 0.85);
+            track.rms_l = (sql * inv_n).sqrt();
+            track.rms_r = (sqr * inv_n).sqrt();
+
+            mix_add_gain(out_l, scratch_l, 1.0);
+            mix_add_gain(out_r, scratch_r, 1.0);
+        } else {
+            track.decay_meters();
+        }
+
+        track.gain_l_smooth = next_l;
+        track.gain_r_smooth = next_r;
+    }
+
+    fn finish_master_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = out_l.len();
         // Master FX chain (Pro-EQ + CLA-2A in chosen order) + spectrum analysis + gain ramp + metering.
         let inspect_master = self.analyzer.target() == AnalyzerTarget::Master;
         if self.master_comp_before_eq {
             if self.master_comp.is_processing() {
                 self.master_comp
-                    .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+                    .process_block(out_l, out_r, self.sample_rate);
             } else {
                 self.master_comp.decay_meters();
             }
         }
         if inspect_master {
-            self.analyzer.push_pre(&out_l[..n], &out_r[..n]);
+            self.analyzer.push_pre(out_l, out_r);
         }
         if self.master_eq.is_processing() {
-            self.master_eq
-                .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+            self.master_eq.process_block(out_l, out_r, self.sample_rate);
         }
         if inspect_master {
-            self.analyzer.push_post(&out_l[..n], &out_r[..n]);
+            self.analyzer.push_post(out_l, out_r);
         }
         if !self.master_comp_before_eq {
             if self.master_comp.is_processing() {
                 self.master_comp
-                    .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+                    .process_block(out_l, out_r, self.sample_rate);
             } else {
                 self.master_comp.decay_meters();
             }
@@ -446,12 +599,12 @@ impl Engine {
 
         let target = self.master_gain_target.0;
         let next = self.master_gain_smooth + (target - self.master_gain_smooth) * 0.35;
-        apply_gain_ramp(&mut out_l[..n], self.master_gain_smooth, next);
-        apply_gain_ramp(&mut out_r[..n], self.master_gain_smooth, next);
+        apply_gain_ramp(out_l, self.master_gain_smooth, next);
+        apply_gain_ramp(out_r, self.master_gain_smooth, next);
         self.master_gain_smooth = next;
 
-        let (pl, sql) = peak_and_sum_sq(&out_l[..n]);
-        let (pr, sqr) = peak_and_sum_sq(&out_r[..n]);
+        let (pl, sql) = peak_and_sum_sq(out_l);
+        let (pr, sqr) = peak_and_sum_sq(out_r);
         let inv_n = 1.0 / (n as f32);
         self.master_peak_l = pl.max(self.master_peak_l * 0.85);
         self.master_peak_r = pr.max(self.master_peak_r * 0.85);
@@ -459,12 +612,18 @@ impl Engine {
         self.master_rms_r = (sqr * inv_n).sqrt();
     }
 
-    fn render_subblock(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+    fn render_subblock(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
         let n = out_l.len();
         let block_start = self.playhead.0;
         let block_end = block_start + n as u64;
         let any_solo = self.tracks.iter().any(|t| t.active && t.solo);
-        let inv_n = 1.0 / (n as f32);
+        let has_input = in_l.len() >= n && in_r.len() >= n;
 
         let analyzer_target = self.analyzer.target();
 
@@ -474,22 +633,16 @@ impl Engine {
                 track.comp.decay_meters();
                 continue;
             }
-            let audible = if any_solo { track.solo } else { !track.muted };
-            let (pan_l, pan_r) = track.pan.stereo_gains();
-            let target_l = if audible {
-                track.gain_target.0 * pan_l
-            } else {
-                0.0
-            };
-            let target_r = if audible {
-                track.gain_target.0 * pan_r
-            } else {
-                0.0
-            };
 
             self.scratch_l[..n].fill(0.0);
             self.scratch_r[..n].fill(0.0);
             let mut has_signal = false;
+
+            if has_input && self.monitor_track == Some(track_idx) {
+                mix_add_gain(&mut self.scratch_l[..n], &in_l[..n], 1.0);
+                mix_add_gain(&mut self.scratch_r[..n], &in_r[..n], 1.0);
+                has_signal = true;
+            }
 
             for clip in &track.clips {
                 let clip_start = clip.start_sample.0;
@@ -532,74 +685,18 @@ impl Engine {
             }
 
             let is_inspected = analyzer_target == AnalyzerTarget::Track(track_idx);
-            let run_eq = track.eq.is_processing() && (has_signal || track.eq.has_tail());
-            let run_comp = track.comp.is_processing() && (has_signal || track.comp.has_tail());
-
-            if track.comp_before_eq {
-                if run_comp {
-                    track.comp.process_block(
-                        &mut self.scratch_l[..n],
-                        &mut self.scratch_r[..n],
-                        self.sample_rate,
-                    );
-                    has_signal = true;
-                } else {
-                    track.comp.decay_meters();
-                }
-            }
-
-            if is_inspected {
-                self.analyzer
-                    .push_pre(&self.scratch_l[..n], &self.scratch_r[..n]);
-            }
-            if run_eq {
-                track.eq.process_block(
-                    &mut self.scratch_l[..n],
-                    &mut self.scratch_r[..n],
-                    self.sample_rate,
-                );
-                has_signal = true;
-            }
-            if is_inspected {
-                self.analyzer
-                    .push_post(&self.scratch_l[..n], &self.scratch_r[..n]);
-            }
-
-            if !track.comp_before_eq {
-                if run_comp {
-                    track.comp.process_block(
-                        &mut self.scratch_l[..n],
-                        &mut self.scratch_r[..n],
-                        self.sample_rate,
-                    );
-                    has_signal = true;
-                } else {
-                    track.comp.decay_meters();
-                }
-            }
-
-            let next_l = track.gain_l_smooth + (target_l - track.gain_l_smooth) * 0.35;
-            let next_r = track.gain_r_smooth + (target_r - track.gain_r_smooth) * 0.35;
-
-            if has_signal {
-                apply_gain_ramp(&mut self.scratch_l[..n], track.gain_l_smooth, next_l);
-                apply_gain_ramp(&mut self.scratch_r[..n], track.gain_r_smooth, next_r);
-
-                let (pl, sql) = peak_and_sum_sq(&self.scratch_l[..n]);
-                let (pr, sqr) = peak_and_sum_sq(&self.scratch_r[..n]);
-                track.peak_l = pl.max(track.peak_l * 0.85);
-                track.peak_r = pr.max(track.peak_r * 0.85);
-                track.rms_l = (sql * inv_n).sqrt();
-                track.rms_r = (sqr * inv_n).sqrt();
-
-                mix_add_gain(out_l, &self.scratch_l[..n], 1.0);
-                mix_add_gain(out_r, &self.scratch_r[..n], 1.0);
-            } else {
-                track.decay_meters();
-            }
-
-            track.gain_l_smooth = next_l;
-            track.gain_r_smooth = next_r;
+            Self::process_track_fx_and_mix(
+                track,
+                &mut self.scratch_l[..n],
+                &mut self.scratch_r[..n],
+                out_l,
+                out_r,
+                self.sample_rate,
+                is_inspected,
+                &mut self.analyzer,
+                any_solo,
+                has_signal,
+            );
         }
 
         if self.metronome_enabled {
