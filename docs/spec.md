@@ -49,6 +49,7 @@ All plugins are built into the native WASM DSP engine. No external installs, no 
 
 | Plugin | Purpose | Core Controls |
 | --- | --- | --- |
+| **Auto-Tune** | Real-time vocal pitch correction & formant | Key, Scale, Input Type, Retune Speed, Flex-Tune, Humanize, Natural Vibrato, Classic/Formant, Throat, Transpose, Mix, Pitch Meter |
 | **Utility** | Gain staging & cleanup | Gain (dB), Pan, Phase Invert, Mono sum, HPF/LPF |
 | **Noise Gate** | Cut room noise between vocal lines | Threshold, Ratio/Range, Attack, Hold, Release |
 | **Parametric EQ** | Surgical vocal cleanup & tone shaping | 6–8 bands (HPF, LPF, shelves, bells), Freq, Gain, Q, live pre/post FFT spectrum |

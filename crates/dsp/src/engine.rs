@@ -5,6 +5,7 @@ use crate::comp::{AnalogMode, CompMode, OptoCompressor};
 use crate::eq::{EqFilterType, EqSlope, ParametricEq};
 use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
 use crate::simd::{apply_gain_ramp, flush_denormal, mix_add_gain, peak_and_sum_sq};
+use crate::tune::{AutoTune, TuneInputType};
 use crate::types::{Db, Hz, LinearGain, Pan, Samples};
 
 pub const MAX_TRACKS: usize = 32;
@@ -14,7 +15,7 @@ pub const MONITOR_TRACK_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
-pub const MAX_FX_SLOTS: usize = 3;
+pub const MAX_FX_SLOTS: usize = 4;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum FxKind {
     Eq = 1,
     Comp = 2,
     Air = 3,
+    Tune = 4,
 }
 
 impl FxKind {
@@ -31,18 +33,20 @@ impl FxKind {
             1 => Some(Self::Eq),
             2 => Some(Self::Comp),
             3 => Some(Self::Air),
+            4 => Some(Self::Tune),
             _ => None,
         }
     }
 }
 
-pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] = [FxKind::Eq, FxKind::Comp, FxKind::Air];
+pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] =
+    [FxKind::Tune, FxKind::Eq, FxKind::Comp, FxKind::Air];
 
 #[inline]
 fn unpack_fx_order(packed: u32) -> [FxKind; MAX_FX_SLOTS] {
     let mut order = DEFAULT_FX_ORDER;
     let mut len = 0usize;
-    for shift in [0_u32, 8, 16] {
+    for shift in [0_u32, 8, 16, 24] {
         let byte = ((packed >> shift) & 0xFF) as u8;
         if let Some(kind) = FxKind::from_u8(byte)
             && !order[..len].contains(&kind)
@@ -103,6 +107,7 @@ pub struct Track {
     pub eq: ParametricEq,
     pub comp: OptoCompressor,
     pub air: FreshAirExciter,
+    pub tune: Box<AutoTune>,
     pub fx_order: [FxKind; MAX_FX_SLOTS],
     pub peak_l: f32,
     pub peak_r: f32,
@@ -124,6 +129,7 @@ impl Track {
             eq: ParametricEq::new(),
             comp: OptoCompressor::new(sample_rate),
             air: FreshAirExciter::new(sample_rate),
+            tune: Box::new(AutoTune::new(sample_rate)),
             fx_order: DEFAULT_FX_ORDER,
             peak_l: 0.0,
             peak_r: 0.0,
@@ -163,6 +169,7 @@ pub struct Engine {
     pub master_eq: ParametricEq,
     pub master_comp: OptoCompressor,
     pub master_air: FreshAirExciter,
+    pub master_tune: Box<AutoTune>,
     pub master_fx_order: [FxKind; MAX_FX_SLOTS],
     pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
@@ -204,6 +211,7 @@ impl Engine {
             master_eq: ParametricEq::new(),
             master_comp: OptoCompressor::new(sr),
             master_air: FreshAirExciter::new(sr),
+            master_tune: Box::new(AutoTune::new(sr)),
             master_fx_order: DEFAULT_FX_ORDER,
             analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
@@ -272,6 +280,7 @@ impl Engine {
                 track.eq = ParametricEq::new();
                 track.comp = OptoCompressor::new(self.sample_rate);
                 track.air = FreshAirExciter::new(self.sample_rate);
+                track.tune.reset(self.sample_rate);
                 track.fx_order = DEFAULT_FX_ORDER;
                 if self.monitor_track == Some(track_id) {
                     self.monitor_track = None;
@@ -392,6 +401,51 @@ impl Engine {
         }
     }
 
+    fn tune_mut(&mut self, target_id: usize) -> Option<&mut AutoTune> {
+        if target_id == MASTER_TARGET_ID {
+            Some(&mut self.master_tune)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| t.tune.as_mut())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_tune_params(
+        &mut self,
+        target_id: usize,
+        enabled: bool,
+        input_type: TuneInputType,
+        classic_mode: bool,
+        formant_enabled: bool,
+        note_mask: u16,
+        retune_speed_ms: f32,
+        flex_tune: f32,
+        humanize: f32,
+        natural_vibrato: f32,
+        transpose: f32,
+        detune_hz: f32,
+        throat: f32,
+        mix: f32,
+    ) {
+        if let Some(tune) = self.tune_mut(target_id) {
+            tune.set_params(
+                enabled,
+                input_type,
+                classic_mode,
+                formant_enabled,
+                note_mask,
+                retune_speed_ms,
+                flex_tune,
+                humanize,
+                natural_vibrato,
+                transpose,
+                detune_hz,
+                throat,
+                mix,
+            );
+        }
+    }
+
     pub fn set_fx_order_packed(&mut self, target_id: usize, packed: u32) {
         let order = unpack_fx_order(packed);
         if target_id == MASTER_TARGET_ID {
@@ -482,6 +536,7 @@ impl Engine {
                         track.decay_meters();
                         track.comp.decay_meters();
                         track.air.decay_meters();
+                        track.tune.decay_meters();
                     }
                 }
                 self.scratch_l[..n].copy_from_slice(&in_l[..n]);
@@ -506,9 +561,11 @@ impl Engine {
                 track.decay_meters();
                 track.comp.decay_meters();
                 track.air.decay_meters();
+                track.tune.decay_meters();
             }
             self.master_comp.decay_meters();
             self.master_air.decay_meters();
+            self.master_tune.decay_meters();
             self.analyzer.decay_silent();
             self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
             self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
@@ -619,6 +676,14 @@ impl Engine {
                         track.air.decay_meters();
                     }
                 }
+                FxKind::Tune => {
+                    if track.tune.is_processing() && (has_signal || track.tune.has_tail()) {
+                        track.tune.process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    } else {
+                        track.tune.decay_meters();
+                    }
+                }
             }
         }
 
@@ -679,6 +744,14 @@ impl Engine {
                         self.master_air.decay_meters();
                     }
                 }
+                FxKind::Tune => {
+                    if self.master_tune.is_processing() {
+                        self.master_tune
+                            .process_block(out_l, out_r, self.sample_rate);
+                    } else {
+                        self.master_tune.decay_meters();
+                    }
+                }
             }
         }
         self.analyzer.tick();
@@ -718,6 +791,7 @@ impl Engine {
                 track.decay_meters();
                 track.comp.decay_meters();
                 track.air.decay_meters();
+                track.tune.decay_meters();
                 continue;
             }
 

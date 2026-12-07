@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use slopdaw_dsp::{
     ANALYZER_TARGET_NONE, AnalogMode, AnalyzerTarget, Clip, CompMode, Db, Engine, EqFilterType,
     EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, MONITOR_TRACK_NONE, Pan,
-    SPECTRUM_BINS, Samples,
+    SPECTRUM_BINS, Samples, TuneInputType,
 };
 
 pub const TELEMETRY_HEADER: usize = 7;
@@ -15,8 +15,12 @@ pub const AIR_TELEMETRY_STRIDE: usize = 2;
 pub const AIR_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
 pub const TELEMETRY_AIR_OFFSET: usize =
     TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
-pub const TELEMETRY_LEN: usize =
+pub const TUNE_TELEMETRY_STRIDE: usize = 4;
+pub const TUNE_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
+pub const TELEMETRY_TUNE_OFFSET: usize =
     TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
+pub const TELEMETRY_LEN: usize =
+    TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -372,6 +376,45 @@ pub extern "C" fn engine_set_air_params(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_set_tune_params(
+    target_id: u32,
+    flags: u32,
+    retune_speed_ms: f32,
+    flex_tune: f32,
+    humanize: f32,
+    natural_vibrato: f32,
+    transpose: f32,
+    detune_hz: f32,
+    throat: f32,
+    mix: f32,
+) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        let enabled = (flags & 1) != 0;
+        let input_type = TuneInputType::from_u32((flags >> 1) & 0x3);
+        let classic_mode = (flags & 8) != 0;
+        let formant_enabled = (flags & 16) != 0;
+        let note_mask = ((flags >> 8) & 0x0FFF) as u16;
+        engine.set_tune_params(
+            target_id as usize,
+            enabled,
+            input_type,
+            classic_mode,
+            formant_enabled,
+            note_mask,
+            retune_speed_ms,
+            flex_tune,
+            humanize,
+            natural_vibrato,
+            transpose,
+            detune_hz,
+            throat,
+            mix,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn engine_set_fx_order(target_id: u32, packed_order: u32) {
     if let Some(engine) = state_mut().engine.as_mut() {
         engine.set_fx_order_packed(target_id as usize, packed_order);
@@ -450,4 +493,17 @@ pub extern "C" fn engine_process(num_samples: usize) {
     let ma_base = TELEMETRY_AIR_OFFSET + MASTER_TARGET_ID * AIR_TELEMETRY_STRIDE;
     s.telemetry[ma_base] = engine.master_air.mid_energy;
     s.telemetry[ma_base + 1] = engine.master_air.high_energy;
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_TUNE_OFFSET + i * TUNE_TELEMETRY_STRIDE;
+        s.telemetry[base] = track.tune.detected_midi;
+        s.telemetry[base + 1] = track.tune.target_midi;
+        s.telemetry[base + 2] = track.tune.correction_cents;
+        s.telemetry[base + 3] = track.tune.input_cents;
+    }
+    let mt_base = TELEMETRY_TUNE_OFFSET + MASTER_TARGET_ID * TUNE_TELEMETRY_STRIDE;
+    s.telemetry[mt_base] = engine.master_tune.detected_midi;
+    s.telemetry[mt_base + 1] = engine.master_tune.target_midi;
+    s.telemetry[mt_base + 2] = engine.master_tune.correction_cents;
+    s.telemetry[mt_base + 3] = engine.master_tune.input_cents;
 }

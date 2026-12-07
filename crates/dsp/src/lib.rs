@@ -4,6 +4,7 @@ pub mod engine;
 pub mod eq;
 pub mod fft;
 pub mod simd;
+pub mod tune;
 pub mod types;
 
 pub use air::FreshAirExciter;
@@ -17,6 +18,7 @@ pub use fft::{
     AnalyzerTarget, FFT_SIZE, SPECTRUM_BINS, SPECTRUM_FLOOR_DB, SPECTRUM_MAX_HZ, SPECTRUM_MIN_HZ,
     SpectrumAnalyzer,
 };
+pub use tune::{AutoTune, TuneInputType};
 pub use types::{Db, Hz, LinearGain, Pan, Samples};
 
 #[cfg(test)]
@@ -131,7 +133,26 @@ mod tests {
         );
         engine.set_fx_order_packed(
             0,
-            (FxKind::Comp as u32) | ((FxKind::Eq as u32) << 8) | ((FxKind::Air as u32) << 16),
+            (FxKind::Tune as u32)
+                | ((FxKind::Comp as u32) << 8)
+                | ((FxKind::Eq as u32) << 16)
+                | ((FxKind::Air as u32) << 24),
+        );
+        engine.set_tune_params(
+            0,
+            true,
+            TuneInputType::AltoTenor,
+            false,
+            true,
+            0x0FFF,
+            10.0,
+            15.0,
+            20.0,
+            0.0,
+            0.0,
+            440.0,
+            100.0,
+            1.0,
         );
         engine.set_air_params(0, true, 55.0, 65.0, -1.0);
         engine.set_comp_params(
@@ -145,6 +166,22 @@ mod tests {
             1.0,
         );
         engine.set_air_params(MASTER_TARGET_ID, true, 30.0, 40.0, 0.0);
+        engine.set_tune_params(
+            MASTER_TARGET_ID,
+            true,
+            TuneInputType::AltoTenor,
+            true,
+            false,
+            0x0FFF,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            440.0,
+            100.0,
+            1.0,
+        );
 
         engine.set_loop(true, Samples(100), Samples(300));
         engine.set_metronome(true);
@@ -623,6 +660,157 @@ mod tests {
                 br[i] = s;
             }
             mod_air.process_block(&mut bl, &mut br, sr);
+            for (&sl, &sr_val) in bl.iter().zip(br.iter()) {
+                assert!(
+                    sl.is_finite() && sr_val.is_finite() && sl.abs() < 8.0 && sr_val.abs() < 8.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn autotune_corrects_pitch_to_scale_and_stays_stable() {
+        let sr = 48_000.0_f32;
+
+        let dft_mag = |buf: &[f32], target_hz: f32| -> f32 {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &s) in buf.iter().enumerate() {
+                let ang = (TAU as f64) * (target_hz as f64) * (i as f64) / (sr as f64);
+                re += (s as f64) * ang.cos();
+                im += (s as f64) * ang.sin();
+            }
+            ((re * re + im * im).sqrt() / buf.len() as f64) as f32
+        };
+
+        let gen_vocal_wave = |freq: f32, idx: usize| -> f32 {
+            let ph = TAU * freq * (idx as f32) / sr;
+            0.35 * ph.sin()
+                + 0.18 * (2.0 * ph).sin()
+                + 0.10 * (3.0 * ph).sin()
+                + 0.05 * (4.0 * ph).sin()
+        };
+
+        // 1. Detuned 430 Hz complex (~40c flat of A4 = 440 Hz) shifts output energy to 440 Hz
+        //    in both Classic Mode (dual-tap resampler) and Formant-Preserving TD-PSOLA mode.
+        for classic_mode in [true, false] {
+            let mut tune = AutoTune::new(sr);
+            tune.set_params(
+                true,
+                TuneInputType::AltoTenor,
+                classic_mode,
+                !classic_mode,
+                0x0FFF,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                440.0,
+                100.0,
+                1.0,
+            );
+            let total = 24_000usize;
+            let mut out = Vec::with_capacity(total);
+            let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+            let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+            let mut idx = 0usize;
+            while idx < total {
+                let n = (total - idx).min(MAX_BLOCK_SIZE);
+                for i in 0..n {
+                    let s = gen_vocal_wave(430.0, idx + i);
+                    bl[i] = s;
+                    br[i] = s;
+                }
+                tune.process_block(&mut bl[..n], &mut br[..n], sr);
+                out.extend_from_slice(&bl[..n]);
+                idx += n;
+            }
+            assert!(
+                (tune.detected_midi - 68.6).abs() < 0.2,
+                "classic={classic_mode}: expected detected_midi ~68.6, got {:.2}",
+                tune.detected_midi
+            );
+            assert!(
+                (tune.target_midi - 69.0).abs() < 0.01,
+                "classic={classic_mode}: expected target_midi == 69.0, got {:.2}",
+                tune.target_midi
+            );
+            assert!(
+                tune.correction_cents > 30.0,
+                "classic={classic_mode}: expected correction_cents > 30, got {:.2}",
+                tune.correction_cents
+            );
+
+            let tail = &out[12_000..];
+            let mag_440 = dft_mag(tail, 440.0);
+            let mag_430 = dft_mag(tail, 430.0);
+            assert!(
+                mag_440 > mag_430 * 2.0,
+                "classic={classic_mode}: expected 440Hz energy ({mag_440:.4}) > 2x 430Hz ({mag_430:.4})"
+            );
+        }
+
+        // 2. C Major scale mask (0b1010_1011_0101) excludes F# (bit 6): 370 Hz (F#4=66) snaps to F4(65) or G4(67).
+        let c_maj_mask = 0b1010_1011_0101_u16;
+        let mut scale_tune = AutoTune::new(sr);
+        scale_tune.set_params(
+            true,
+            TuneInputType::AltoTenor,
+            false,
+            true,
+            c_maj_mask,
+            5.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            440.0,
+            100.0,
+            1.0,
+        );
+        let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+        for b in 0..80 {
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = gen_vocal_wave(370.0, b * MAX_BLOCK_SIZE + i);
+                bl[i] = s;
+                br[i] = s;
+            }
+            scale_tune.process_block(&mut bl, &mut br, sr);
+        }
+        assert!(
+            (scale_tune.target_midi - 65.0).abs() < 0.01
+                || (scale_tune.target_midi - 67.0).abs() < 0.01,
+            "expected F#4 in C Major to snap to 65 (F4) or 67 (G4), got {:.2}",
+            scale_tune.target_midi
+        );
+
+        // 3. Rapid parameter modulation across extreme bounds stays finite and bounded.
+        let mut mod_tune = AutoTune::new(sr);
+        for step in 0..200 {
+            let classic = step % 2 == 0;
+            mod_tune.set_params(
+                true,
+                TuneInputType::Instrument,
+                classic,
+                !classic,
+                if step % 3 == 0 { c_maj_mask } else { 0x0FFF },
+                if classic { 0.0 } else { 400.0 },
+                if classic { 0.0 } else { 100.0 },
+                if classic { 0.0 } else { 100.0 },
+                if classic { -12.0 } else { 12.0 },
+                if classic { -12.0 } else { 12.0 },
+                if step % 2 == 0 { 415.0 } else { 465.0 },
+                if step % 2 == 0 { 50.0 } else { 200.0 },
+                1.0,
+            );
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = gen_vocal_wave(261.63, step * MAX_BLOCK_SIZE + i);
+                bl[i] = s;
+                br[i] = s;
+            }
+            mod_tune.process_block(&mut bl, &mut br, sr);
             for (&sl, &sr_val) in bl.iter().zip(br.iter()) {
                 assert!(
                     sl.is_finite() && sr_val.is_finite() && sl.abs() < 8.0 && sr_val.abs() < 8.0
