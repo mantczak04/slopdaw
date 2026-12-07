@@ -1,18 +1,28 @@
 # slopdaw
 
-An open-source digital audio workstation, written entirely by AI coding agents.
+A fast, lightweight, browser-based DAW for recording, mixing, and mastering vocals over beats — running 100% locally on client hardware.
 
-## Status
+Built entirely by AI coding agents.
 
-Pre-alpha. There is nothing to run yet, and the tech stack has not been chosen.
+## What it does
 
-## How it is built
+- Import a backing track / beat (WAV, MP3, FLAC, M4A, OGG)
+- Set BPM, snap to grid, and use a metronome
+- Record vocals from a microphone with low-latency monitoring and latency compensation
+- Edit multi-track audio (trim, split, move, fade, gain, volume, pan, mute, solo)
+- Mix and master with built-in zero-install plugins (EQ, compressor, de-esser, gate, saturation, delay, reverb, true-peak limiter)
+- Render/export locally faster than realtime
 
-Every line of code here is written by AI agents (Claude Code, Google Antigravity and others), steered and reviewed by the maintainer. The rules those agents follow live in [AGENTS.md](AGENTS.md). It is also the best place for humans to start reading.
+## What it does not do
 
-## Contributing
+No MIDI, no virtual instruments/synths, no third-party VST/AU hosting, no cloud uploads or accounts.
 
-Contributions are welcome, whether you write them yourself or with an agent. Read [AGENTS.md](AGENTS.md) first; its rules apply to every change. Open an issue before starting anything large, then send a pull request.
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — rules and workflow for AI agents working on this repo
+- [docs/spec.md](docs/spec.md) — product specification, plugin suite, and performance budgets
+- [docs/architecture.md](docs/architecture.md) — technical architecture (Rust/WASM SIMD + WebGPU + AudioWorklet + OPFS)
+- [docs/decisions/](docs/decisions/) — architecture decision records
 
 ## License
 

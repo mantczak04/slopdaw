@@ -1,64 +1,68 @@
 # slopdaw
 
-slopdaw is an open-source digital audio workstation (DAW), licensed under [LICENSE](LICENSE). All code, docs and config here are written by AI agents. The maintainer sets direction, reviews and makes the decisions.
+slopdaw is an open-source, browser-based digital audio workstation (DAW) for recording, mixing, and mastering vocals over beats, running 100% locally on the client. Licensed under [LICENSE](LICENSE).
 
-You have no memory of earlier sessions and neither will the next agent. Everything that matters must end up in the repository: code, this file, a unit's `AGENTS.md`, or a decision record. Nothing important may live only in a chat.
+All code, docs, and config are written and maintained by AI coding agents. The maintainer sets product direction and approves major decisions. No human reads the code — optimize for runtime speed, low latency, determinism, and machine verifiability, not human-style abstractions.
+
+Agents have no memory across sessions. Everything that matters must live in this repo (`AGENTS.md`, `docs/`, or unit-level `AGENTS.md`).
+
+## Docs
+
+Read these before making changes:
+
+- [docs/spec.md](docs/spec.md) — product scope, core workflow, built-in plugins, non-goals, performance budgets.
+- [docs/architecture.md](docs/architecture.md) — threading model, memory layout, real-time invariants, repo layout, milestones.
+- [docs/decisions/](docs/decisions/) — architecture decision records (`NNNN-short-title.md`). Read relevant ADRs before touching an area; do not reverse a decision without maintainer approval.
 
 ## Status
 
-Nothing is built yet and the tech stack is not chosen.
+Specification and architecture are defined; code is not scaffolded yet.
 
-The first piece of work is choosing it: research the options (platform, audio engine language, UI technology, audio I/O, plugin formats), present the tradeoffs with sources, and let the maintainer decide. Do not pick a stack, add a toolchain or scaffold code before that decision is made. The change that introduces the stack also:
-
-- records the decision in `docs/decisions/` (see Decisions),
-- replaces this Status section and fills in Stack, Layout and Commands below,
-- adds `scripts/check.sh`, the one command that verifies the whole repo,
-- adds CI that runs `scripts/check.sh` on every push to `main`,
-- adds a Claude Code `Stop` hook in `.claude/settings.json` that runs `scripts/check.sh` when the working tree has changes and exits 2 on failure, so the agent keeps working until it passes.
+Next milestone (**M0**): scaffold the Rust + Web workspace, `scripts/check.sh`, CI on `main`, and the Claude Code `Stop` hook in `.claude/settings.json`, then update the Commands section below.
 
 ## Stack
 
-Not chosen.
+- **Audio / DSP engine**: Rust -> WebAssembly (`wasm32-unknown-unknown`, `+simd128`), running in a single `AudioWorkletProcessor` (real-time) and Web Worker (offline bounce).
+- **Audio I/O**: Web Audio API (`AudioContext` + `AudioWorklet`) and `getUserMedia` (raw mic capture, browser voice processing disabled).
+- **Timeline & visual rendering**: WebGPU (WGSL) for waveforms, playhead, beat grid, FFT spectrum, and meters (plus async GPU compute where beneficial).
+- **UI shell**: TypeScript (strict), Vite, SolidJS (controls/chrome only; never in the 60–120 FPS render loop).
+- **Local storage**: OPFS (`FileSystemSyncAccessHandle` in Worker) + portable `.slopdaw` archive export/import.
+- **IPC**: `SharedArrayBuffer` lock-free SPSC ring buffers (requires COOP/COEP headers).
 
 ## Layout
 
-Not set. It is defined together with the stack.
+Planned layout (created in M0):
 
-Each unit of code (an app or a library) gets its own `AGENTS.md`: purpose in 1-2 sentences, entry points, commands, interfaces other units depend on, constraints and pitfalls. Keep it under 100 lines and only write what reading the code would not tell you. Next to it goes a `CLAUDE.md` containing only `@AGENTS.md`, so Claude Code loads it when it touches the unit. Antigravity does not load nested `AGENTS.md` files on its own, so read a unit's `AGENTS.md` before changing that unit. Create it together with the unit and keep it true in the same commit as any change that affects it.
+- `crates/dsp/` — zero-alloc Rust DSP core, SIMD kernels, built-in plugins.
+- `crates/engine-wasm/` — WASM ABI bindings for real-time worklet and offline render.
+- `web/` — Vite + TypeScript + SolidJS UI, WebGPU renderer, audio/storage workers.
+- `scripts/check.sh` — single command that verifies the entire repo.
+
+Each unit (`crates/*`, `web/`) gets its own `AGENTS.md` (under 100 lines: purpose, entry points, commands, invariants, pitfalls) and a sibling `CLAUDE.md` containing only `@AGENTS.md`. Read a unit's `AGENTS.md` before modifying it and keep it updated in the same commit.
 
 ## Commands
 
-None yet. Once `scripts/check.sh` exists, run it after every change. Work is not done until it passes.
+None yet. Once `scripts/check.sh` exists, run it after every change; work is not done until it passes.
 
-## How to work
+## Rules
 
-- Make it work first, in small steps. No speculative abstractions, options or layers for needs nobody has stated.
-- Do not invent product requirements. When a product or architecture question has no recorded answer, ask the maintainer and give the options with their tradeoffs.
-- Verify before you call something done: run the checks, and for anything a user hears or sees, run the app. If you could not verify something, say so plainly.
-- Tests exist to catch breakage a user would notice and regressions in performance (CPU, memory, latency, size). Do not write tests that restate the implementation or exist only for coverage.
-- Every dependency's license must be compatible with [LICENSE](LICENSE). If unsure, ask before adding it. Pin exact versions and prefer few, well-maintained dependencies.
-- Code, comments, docs and commit messages are in English.
-
-## Decisions
-
-Record every decision that is not obvious from the code (stack, architecture, file formats, real-time constraints, a rejected approach) in `docs/decisions/NNNN-short-title.md`, numbered from `0001`. Each record has the date, context, the decision, alternatives considered and consequences. Create the folder with the first record.
-
-Read the records for an area before working in it. Do not reverse a decision without asking the maintainer; if it changes, write a new record that supersedes the old one. This file holds the current rules; the reasons live in the records.
+- **Scope discipline**: Build only what is in [docs/spec.md](docs/spec.md). No MIDI, no virtual instruments, no third-party plugin hosting, no backend/cloud, no speculative abstractions.
+- **Real-time audio invariants**: Inside the `AudioWorklet` render path: zero heap allocations, zero locks, zero GC, zero `postMessage` per quantum. Use preallocated linear memory, lock-free ring buffers, and WASM SIMD128 where hot.
+- **Small steps**: Make it work first, verify it, then optimize with measurements.
+- **Verification**: Run `scripts/check.sh` and verify audible/visible changes in a real browser. If something could not be verified, state it plainly.
+- **Tests**: Test DSP correctness, audible/visible user workflows, and performance budgets (CPU, latency, memory, bundle size). Do not write tests that merely mirror implementation or chase coverage.
+- **Dependencies**: Pin exact versions, prefer minimal dependencies, and ensure licenses are compatible with [LICENSE](LICENSE).
+- **Language**: Code, comments, docs, and commit messages in English.
+- **Decisions**: Record non-obvious technical/product decisions in `docs/decisions/NNNN-short-title.md` (date, context, decision, alternatives, consequences).
 
 ## Git
 
-- Commit and push directly to `main`. Outside contributors open pull requests from forks.
-- Conventional Commits: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`, with a scope when it helps, e.g. `feat(engine): add a sine oscillator`. Imperative, lowercase, no trailing period.
-- Every commit covers exactly one thing, so a reviewer can read it without switching context. Split work along its natural parts, and keep each commit passing `scripts/check.sh`.
-- Never force push or rewrite pushed history. Never commit secrets or `.env` files.
-- After pushing, check CI. A red `main` is fixed before anything else.
+- Commit and push directly to `main` after every visible stage of work (even small ones). Enforced by the `Stop` hooks in `.agents/hooks.json` (Antigravity) and `.claude/settings.json` (Claude Code).
+- Conventional Commits: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`, with optional scope (e.g. `feat(dsp): add biquad eq`). Imperative, lowercase, no trailing period.
+- One logical change per commit; every commit must pass `scripts/check.sh`.
+- Never force-push or commit secrets / `.env` files.
+- Check CI after pushing; fix a red `main` before anything else.
 
-## Agent setup
+## Agent Config
 
-This file is the single source of truth for every coding agent. Claude Code reads it through `CLAUDE.md`, which contains only `@AGENTS.md`. Antigravity and other tools that support `AGENTS.md` read it directly. Put rules here, never in `CLAUDE.md`, and do not add a `GEMINI.md`. Keep this file under 200 lines; move unit-specific detail into the unit's `AGENTS.md`.
-
-- Claude Code: shared config in `.claude/settings.json` (permissions now, hooks once there is something to run). Personal overrides go in `.claude/settings.local.json` and `CLAUDE.local.md`, both gitignored.
-- Antigravity: reads `AGENTS.md` and the `.agents/` folder. It documents no committed permissions file; permissions are set per user in the app.
-- Skills (none yet): add one only for a repeated multi-step workflow. Use the Agent Skills format, `SKILL.md` with `name` and `description` frontmatter. Put it in `.agents/skills/<name>/`, which Antigravity reads, and link it for Claude Code with a per-skill symlink `.claude/skills/<name> -> ../../.agents/skills/<name>` (Claude Code documents per-skill symlinks, not a symlinked `.claude/skills` folder). Confirm in a new session that both tools list it.
-- Anything that must happen every time belongs in a hook or in `scripts/check.sh`, not in prose here.
-- Changes under `.claude/` or `.agents/` load only in a new session.
+This file is the single source of truth for all coding agents (`CLAUDE.md` only contains `@AGENTS.md`; do not add `GEMINI.md`). Keep this file under 150 lines; put module details in unit `AGENTS.md` files. Hooks live in `.agents/hooks.json` (Antigravity) and `.claude/settings.json` (Claude Code).
