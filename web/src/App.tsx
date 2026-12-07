@@ -35,6 +35,14 @@ function formatTimeBarBeat(sample: number, sr: number, bpm: number): string {
   return `${String(mins).padStart(2, "0")}:${remSec.toFixed(2).padStart(5, "0")} | ${bar}.${beat}`;
 }
 
+function isTextEditingTarget(target: EventTarget | null): boolean {
+  if (target instanceof HTMLTextAreaElement) return true;
+  if (target instanceof HTMLInputElement) {
+    return !["range", "button", "checkbox", "radio", "submit", "reset", "color", "file"].includes(target.type);
+  }
+  return false;
+}
+
 export default function App() {
   const project = new ProjectController();
 
@@ -181,6 +189,20 @@ export default function App() {
     rafId = requestAnimationFrame(frame);
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const keyLower = e.key.toLowerCase();
+        if (keyLower === "z" || keyLower === "y") {
+          if (isTextEditingTarget(e.target)) return;
+          e.preventDefault();
+          const changed = e.shiftKey || keyLower === "y" ? project.redo() : project.undo();
+          if (changed) {
+            dragClip = null;
+            setClipMenu(null);
+          }
+          return;
+        }
+      }
+
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -219,6 +241,7 @@ export default function App() {
     };
 
     const onWindowMouseDown = (e: MouseEvent) => {
+      project.history.setPointerActive(true);
       if (clipMenu() && !(e.target instanceof Element && e.target.closest(".clip-context-menu"))) {
         setClipMenu(null);
       }
@@ -240,6 +263,7 @@ export default function App() {
     };
 
     const onWindowMouseUp = () => {
+      project.history.setPointerActive(false);
       if (dragClip && canvasEl) {
         canvasEl.style.cursor = "grab";
       }
@@ -247,10 +271,15 @@ export default function App() {
       dragClip = null;
     };
 
+    const onWindowBlur = () => {
+      project.history.setPointerActive(false);
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mousedown", onWindowMouseDown);
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onWindowBlur);
 
     onCleanup(() => {
       alive = false;
@@ -260,6 +289,7 @@ export default function App() {
       window.removeEventListener("mousedown", onWindowMouseDown);
       window.removeEventListener("mousemove", onWindowMouseMove);
       window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
     });
   });
 
@@ -418,6 +448,25 @@ export default function App() {
             onClick={() => project.toggleMetronome()}
           >
             Click
+          </button>
+        </div>
+
+        <div class="btn-group">
+          <button
+            class="btn"
+            disabled={!project.history.canUndo()}
+            title={project.history.undoLabel() ? `Undo ${project.history.undoLabel()} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+            onClick={() => project.undo()}
+          >
+            ↶
+          </button>
+          <button
+            class="btn"
+            disabled={!project.history.canRedo()}
+            title={project.history.redoLabel() ? `Redo ${project.history.redoLabel()} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
+            onClick={() => project.redo()}
+          >
+            ↷
           </button>
         </div>
 
@@ -823,7 +872,7 @@ export default function App() {
         <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
         <span>{project.statusText()}</span>
         <div class="spacer" />
-        <span>Space: Play · R: Rec · Enter: RTZ · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+        <span>Space: Play · R: Rec · Enter: RTZ · Ctrl+Z: Undo · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
       </footer>
     </div>
   );

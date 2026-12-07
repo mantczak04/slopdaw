@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import { createStore, type SetStoreFunction } from "solid-js/store";
+import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
 import {
   AudioEngineClient,
   type DecodedAsset,
@@ -20,6 +20,7 @@ import {
 } from "../audio/eqMath";
 import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS, MONITOR_TRACK_NONE, readTelemetryPlayhead } from "../audio/sab";
 import type { LiveRecordingPreview } from "../render/TimelineRenderer";
+import { HistoryManager } from "./history";
 import { SelectionManager, type Selectable } from "./selection";
 
 export interface ClipSelection extends Selectable {
@@ -101,6 +102,135 @@ export interface TrackState {
   fxChain: FxPluginId[];
 }
 
+export interface ProjectSnapshot {
+  readonly bpm: number;
+  readonly loopEnabled: boolean;
+  readonly loopStartSample: number;
+  readonly loopEndSample: number;
+  readonly masterGainDb: number;
+  readonly masterEq: TrackEqState;
+  readonly masterComp: TrackCompState;
+  readonly masterAir: TrackAirState;
+  readonly masterFxChain: FxPluginId[];
+  readonly tracks: TrackState[];
+}
+
+function cloneEq(eq: TrackEqState): TrackEqState {
+  return {
+    enabled: eq.enabled,
+    outputGainDb: eq.outputGainDb,
+    bands: eq.bands.map((b) => ({
+      index: b.index,
+      enabled: b.enabled,
+      bypassed: b.bypassed,
+      filterType: b.filterType,
+      slope: b.slope,
+      freqHz: b.freqHz,
+      gainDb: b.gainDb,
+      q: b.q,
+    })),
+  };
+}
+
+function cloneComp(comp: TrackCompState): TrackCompState {
+  return {
+    enabled: comp.enabled,
+    mode: comp.mode,
+    analog: comp.analog,
+    peakReduction: comp.peakReduction,
+    gain: comp.gain,
+    hiFreq: comp.hiFreq,
+    mix: comp.mix,
+  };
+}
+
+function cloneAir(air: TrackAirState): TrackAirState {
+  return {
+    enabled: air.enabled,
+    midAir: air.midAir,
+    highAir: air.highAir,
+    trimDb: air.trimDb,
+    linked: air.linked,
+  };
+}
+
+function cloneClip(clip: ClipState): ClipState {
+  return {
+    id: clip.id,
+    assetId: clip.assetId,
+    name: clip.name,
+    startSample: clip.startSample,
+    offsetSample: clip.offsetSample,
+    lengthSamples: clip.lengthSamples,
+    gainDb: clip.gainDb,
+  };
+}
+
+function cloneTrack(track: TrackState, armedOverride = false): TrackState {
+  return {
+    id: track.id,
+    name: track.name,
+    color: track.color,
+    gainDb: track.gainDb,
+    pan: track.pan,
+    muted: track.muted,
+    solo: track.solo,
+    armed: armedOverride,
+    clips: track.clips.map(cloneClip),
+    eq: cloneEq(track.eq),
+    comp: cloneComp(track.comp),
+    air: cloneAir(track.air),
+    fxChain: [...track.fxChain],
+  };
+}
+
+function cloneTracks(tracks: readonly TrackState[], armedTrackId: number | null = null): TrackState[] {
+  return tracks.map((t) => cloneTrack(t, armedTrackId !== null && t.id === armedTrackId));
+}
+
+function eqBandEqual(a: EqBandState, b: EqBandState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.bypassed === b.bypassed &&
+    a.filterType === b.filterType &&
+    a.slope === b.slope &&
+    a.freqHz === b.freqHz &&
+    a.gainDb === b.gainDb &&
+    a.q === b.q
+  );
+}
+
+function compEqual(a: TrackCompState, b: TrackCompState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.mode === b.mode &&
+    a.analog === b.analog &&
+    a.peakReduction === b.peakReduction &&
+    a.gain === b.gain &&
+    a.hiFreq === b.hiFreq &&
+    a.mix === b.mix
+  );
+}
+
+function airDspEqual(a: TrackAirState, b: TrackAirState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.midAir === b.midAir &&
+    a.highAir === b.highAir &&
+    a.trimDb === b.trimDb
+  );
+}
+
+function clipEqual(a: ClipState, b: ClipState): boolean {
+  return (
+    a.assetId === b.assetId &&
+    a.startSample === b.startSample &&
+    a.offsetSample === b.offsetSample &&
+    a.lengthSamples === b.lengthSamples &&
+    a.gainDb === b.gainDb
+  );
+}
+
 const TRACK_COLORS = [
   "#38bdf8", // sky
   "#f472b6", // pink
@@ -147,6 +277,8 @@ export class ProjectController {
   private readonly setFxZOrder: (v: readonly number[]) => void;
 
   readonly selection: SelectionManager<ProjectSelection>;
+  readonly history = new HistoryManager<ProjectSnapshot>();
+  private historyTxDepth = 0;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -332,6 +464,257 @@ export class ProjectController {
 
   private syncedOnce = false;
 
+  private captureSnapshot(): ProjectSnapshot {
+    return {
+      bpm: this.bpm(),
+      loopEnabled: this.loopEnabled(),
+      loopStartSample: this.loopStartSample(),
+      loopEndSample: this.loopEndSample(),
+      masterGainDb: this.masterGainDb(),
+      masterEq: cloneEq(this.masterEq),
+      masterComp: cloneComp(this.masterComp),
+      masterAir: cloneAir(this.masterAir),
+      masterFxChain: [...this.masterFxChain()],
+      tracks: cloneTracks(this.tracks),
+    };
+  }
+
+  private recordUndo(label: string, mergeKey?: string): void {
+    if (this.historyTxDepth > 0) return;
+    const discarded = this.history.push(label, this.captureSnapshot(), mergeKey);
+    if (discarded) {
+      this.gcUnusedAssets();
+    }
+  }
+
+  private runHistoryTx<T>(label: string, fn: () => T): T {
+    this.recordUndo(label);
+    this.historyTxDepth++;
+    try {
+      return fn();
+    } finally {
+      this.historyTxDepth--;
+    }
+  }
+
+  private gcUnusedAssets(): void {
+    const used = new Set<number>();
+    for (const t of this.tracks) {
+      for (const clip of t.clips) {
+        used.add(clip.assetId);
+      }
+    }
+    this.history.forEachSnapshot((snap) => {
+      for (const t of snap.tracks) {
+        for (const clip of t.clips) {
+          used.add(clip.assetId);
+        }
+      }
+    });
+    for (const assetId of Array.from(this.assets.keys())) {
+      if (!used.has(assetId)) {
+        this.assets.delete(assetId);
+        this.audio.freeAsset(assetId);
+      }
+    }
+  }
+
+  undo(): boolean {
+    if (this.recording() || this.recTransitioning) return false;
+    const prev = this.captureSnapshot();
+    const entry = this.history.undo(prev);
+    if (!entry) return false;
+    this.applySnapshot(prev, entry.snapshot);
+    this.setStatusText(`Undid: ${entry.label}`);
+    return true;
+  }
+
+  redo(): boolean {
+    if (this.recording() || this.recTransitioning) return false;
+    const prev = this.captureSnapshot();
+    const entry = this.history.redo(prev);
+    if (!entry) return false;
+    this.applySnapshot(prev, entry.snapshot);
+    this.setStatusText(`Redid: ${entry.label}`);
+    return true;
+  }
+
+  private diffSyncEq(targetId: number, prevEq: TrackEqState, nextEq: TrackEqState): void {
+    const c = this.audio.commands;
+    if (prevEq.enabled !== nextEq.enabled) {
+      c.setEqEnabled(targetId, nextEq.enabled);
+    }
+    if (prevEq.outputGainDb !== nextEq.outputGainDb) {
+      c.setEqOutputGainDb(targetId, nextEq.outputGainDb);
+    }
+    for (let i = 0; i < MAX_EQ_BANDS; i++) {
+      const pa = prevEq.bands[i];
+      const nb = nextEq.bands[i];
+      if (nb && (!pa || !eqBandEqual(pa, nb))) {
+        c.setEqBand(
+          targetId,
+          nb.index,
+          nb.enabled,
+          nb.bypassed,
+          nb.filterType,
+          nb.slope,
+          nb.freqHz,
+          nb.gainDb,
+          nb.q,
+        );
+      }
+    }
+  }
+
+  private diffSyncComp(targetId: number, prevComp: TrackCompState, nextComp: TrackCompState): void {
+    if (!compEqual(prevComp, nextComp)) {
+      this.syncCompToEngine(targetId, nextComp);
+    }
+  }
+
+  private diffSyncAir(targetId: number, prevAir: TrackAirState, nextAir: TrackAirState): void {
+    if (!airDspEqual(prevAir, nextAir)) {
+      this.syncAirToEngine(targetId, nextAir);
+    }
+  }
+
+  private applySnapshot(prev: ProjectSnapshot, next: ProjectSnapshot): void {
+    const armedTrackId = this.armedTrack()?.id ?? null;
+    const restoredTracks = cloneTracks(next.tracks, armedTrackId);
+    if (armedTrackId !== null && !restoredTracks.some((t) => t.id === armedTrackId)) {
+      this.audio.disableMic();
+    }
+
+    this.setBpmSignal(next.bpm);
+    this.setLoopEnabledSignal(next.loopEnabled);
+    this.setLoopStartSignal(next.loopStartSample);
+    this.setLoopEndSignal(next.loopEndSample);
+    this.setMasterGainDbSignal(next.masterGainDb);
+    this.setMasterEq(reconcile(cloneEq(next.masterEq)));
+    this.setMasterComp(reconcile(cloneComp(next.masterComp)));
+    this.setMasterAir(reconcile(cloneAir(next.masterAir)));
+    this.setMasterFxChain([...next.masterFxChain]);
+    this.setTracks(reconcile(restoredTracks, { key: "id" }));
+
+    const nextTrackIds = new Set(next.tracks.map((t) => t.id));
+    for (const openId of this.openFxTargets()) {
+      if (openId !== MASTER_TRACK_ID && !nextTrackIds.has(openId)) {
+        this.closeFx(openId);
+      }
+    }
+
+    const nextTrackMap = new Map(next.tracks.map((t) => [t.id, t]));
+    this.selection.clearWhere((sel) => {
+      if (sel.kind === "clip") {
+        const track = nextTrackMap.get(sel.trackId);
+        return !track || !track.clips.some((c) => c.id === sel.clipId);
+      }
+      if (sel.kind === "eq-band") {
+        const chain = sel.targetId === MASTER_TRACK_ID ? next.masterFxChain : nextTrackMap.get(sel.targetId)?.fxChain;
+        const eq = sel.targetId === MASTER_TRACK_ID ? next.masterEq : nextTrackMap.get(sel.targetId)?.eq;
+        return !chain?.includes("eq") || !eq?.bands[sel.bandIdx]?.enabled;
+      }
+      const chain = sel.targetId === MASTER_TRACK_ID ? next.masterFxChain : nextTrackMap.get(sel.targetId)?.fxChain;
+      return !chain?.includes(sel.pluginId);
+    });
+
+    if (!this.syncedOnce) return;
+
+    const c = this.audio.commands;
+    if (prev.bpm !== next.bpm) {
+      c.setBpm(next.bpm);
+    }
+    if (
+      prev.loopEnabled !== next.loopEnabled ||
+      prev.loopStartSample !== next.loopStartSample ||
+      prev.loopEndSample !== next.loopEndSample
+    ) {
+      c.setLoop(next.loopEnabled, next.loopStartSample, next.loopEndSample);
+    }
+    if (prev.masterGainDb !== next.masterGainDb) {
+      c.setMasterGainDb(next.masterGainDb);
+    }
+
+    this.diffSyncEq(MASTER_TRACK_ID, prev.masterEq, next.masterEq);
+    this.diffSyncComp(MASTER_TRACK_ID, prev.masterComp, next.masterComp);
+    this.diffSyncAir(MASTER_TRACK_ID, prev.masterAir, next.masterAir);
+    const prevMasterOrder = packFxOrder(prev.masterFxChain);
+    const nextMasterOrder = packFxOrder(next.masterFxChain);
+    if (prevMasterOrder !== nextMasterOrder) {
+      c.setFxOrder(MASTER_TRACK_ID, nextMasterOrder);
+    }
+
+    const prevTrackMap = new Map(prev.tracks.map((t) => [t.id, t]));
+    for (const prevTrack of prev.tracks) {
+      if (!nextTrackMap.has(prevTrack.id)) {
+        c.setTrackActive(prevTrack.id, false);
+      }
+    }
+
+    for (const nextTrack of next.tracks) {
+      const prevTrack = prevTrackMap.get(nextTrack.id);
+      if (!prevTrack) {
+        c.setTrackActive(nextTrack.id, true);
+        c.setTrackGainDb(nextTrack.id, nextTrack.gainDb);
+        c.setTrackPan(nextTrack.id, nextTrack.pan);
+        c.setTrackMute(nextTrack.id, nextTrack.muted);
+        c.setTrackSolo(nextTrack.id, nextTrack.solo);
+        this.syncEqToEngine(nextTrack.id, nextTrack.eq);
+        this.syncCompToEngine(nextTrack.id, nextTrack.comp);
+        this.syncAirToEngine(nextTrack.id, nextTrack.air);
+        c.setFxOrder(nextTrack.id, packFxOrder(nextTrack.fxChain));
+        for (const clip of nextTrack.clips) {
+          c.upsertClip(
+            nextTrack.id,
+            clip.id,
+            clip.assetId,
+            clip.startSample,
+            clip.offsetSample,
+            clip.lengthSamples,
+            clip.gainDb,
+          );
+        }
+        continue;
+      }
+
+      if (prevTrack.gainDb !== nextTrack.gainDb) c.setTrackGainDb(nextTrack.id, nextTrack.gainDb);
+      if (prevTrack.pan !== nextTrack.pan) c.setTrackPan(nextTrack.id, nextTrack.pan);
+      if (prevTrack.muted !== nextTrack.muted) c.setTrackMute(nextTrack.id, nextTrack.muted);
+      if (prevTrack.solo !== nextTrack.solo) c.setTrackSolo(nextTrack.id, nextTrack.solo);
+
+      this.diffSyncEq(nextTrack.id, prevTrack.eq, nextTrack.eq);
+      this.diffSyncComp(nextTrack.id, prevTrack.comp, nextTrack.comp);
+      this.diffSyncAir(nextTrack.id, prevTrack.air, nextTrack.air);
+      const prevOrder = packFxOrder(prevTrack.fxChain);
+      const nextOrder = packFxOrder(nextTrack.fxChain);
+      if (prevOrder !== nextOrder) {
+        c.setFxOrder(nextTrack.id, nextOrder);
+      }
+
+      const prevClips = new Map(prevTrack.clips.map((cl) => [cl.id, cl]));
+      const nextClips = new Set(nextTrack.clips.map((cl) => cl.id));
+      for (const pc of prevTrack.clips) {
+        if (!nextClips.has(pc.id)) {
+          c.removeClip(nextTrack.id, pc.id);
+        }
+      }
+      for (const nc of nextTrack.clips) {
+        const pc = prevClips.get(nc.id);
+        if (!pc || !clipEqual(pc, nc)) {
+          c.upsertClip(
+            nextTrack.id,
+            nc.id,
+            nc.assetId,
+            nc.startSample,
+            nc.offsetSample,
+            nc.lengthSamples,
+            nc.gainDb,
+          );
+        }
+      }
+    }
+  }
+
   async ensureAudioReady(): Promise<void> {
     await this.audio.ensureStarted();
     if (!this.syncedOnce) {
@@ -345,19 +728,17 @@ export class ProjectController {
     c.setEqEnabled(targetId, eq.enabled);
     c.setEqOutputGainDb(targetId, eq.outputGainDb);
     for (const band of eq.bands) {
-      if (band.enabled) {
-        c.setEqBand(
-          targetId,
-          band.index,
-          band.enabled,
-          band.bypassed,
-          band.filterType,
-          band.slope,
-          band.freqHz,
-          band.gainDb,
-          band.q,
-        );
-      }
+      c.setEqBand(
+        targetId,
+        band.index,
+        band.enabled,
+        band.bypassed,
+        band.filterType,
+        band.slope,
+        band.freqHz,
+        band.gainDb,
+        band.q,
+      );
     }
   }
 
@@ -598,9 +979,11 @@ export class ProjectController {
 
       const takeLabel = `take-${this.nextTakeId - 1}.wav`;
       const asset = await this.audio.uploadRawAsset(takeLabel, res.left, res.right);
-      this.assets.set(asset.id, asset);
-      this.addClipToTrack(targetTrackId, asset, startSample, offsetSample, lengthSamples);
-      this.setLoopRange(0, Math.max(this.loopEndSample(), startSample + lengthSamples));
+      this.runHistoryTx(`Record ${takeLabel}`, () => {
+        this.assets.set(asset.id, asset);
+        this.addClipToTrack(targetTrackId, asset, startSample, offsetSample, lengthSamples);
+        this.setLoopRange(0, Math.max(this.loopEndSample(), startSample + lengthSamples));
+      });
 
       const durSec = (lengthSamples / sr).toFixed(1);
       const compMs = Math.round((totalCompSamples / sr) * 1000);
@@ -641,11 +1024,14 @@ export class ProjectController {
 
   setBpm(bpm: number): void {
     const clamped = Math.max(20, Math.min(300, Math.round(bpm * 10) / 10));
+    if (clamped === this.bpm()) return;
+    this.recordUndo("Change BPM", "bpm");
     this.setBpmSignal(clamped);
     this.audio.commands.setBpm(clamped);
   }
 
   toggleLoop(): void {
+    this.recordUndo("Toggle Loop");
     const next = !this.loopEnabled();
     this.setLoopEnabledSignal(next);
     this.audio.commands.setLoop(next, this.loopStartSample(), this.loopEndSample());
@@ -654,6 +1040,8 @@ export class ProjectController {
   setLoopRange(startSample: number, endSample: number): void {
     const s = Math.max(0, Math.round(startSample));
     const e = Math.max(s + 1024, Math.round(endSample));
+    if (s === this.loopStartSample() && e === this.loopEndSample()) return;
+    this.recordUndo("Change Loop Range", "loop-range");
     this.setLoopStartSignal(s);
     this.setLoopEndSignal(e);
     this.audio.commands.setLoop(this.loopEnabled(), s, e);
@@ -666,6 +1054,8 @@ export class ProjectController {
   }
 
   setMasterGainDb(db: number): void {
+    if (db === this.masterGainDb()) return;
+    this.recordUndo("Master Volume", "master:gain");
     this.setMasterGainDbSignal(db);
     this.audio.commands.setMasterGainDb(db);
   }
@@ -680,6 +1070,7 @@ export class ProjectController {
       }
     }
     if (id < 0) return null;
+    this.recordUndo("Add Track");
     const track: TrackState = {
       id,
       name: name ?? `Track ${id + 1}`,
@@ -708,13 +1099,14 @@ export class ProjectController {
 
   removeTrack(trackId: number): void {
     const track = this.tracks.find((t) => t.id === trackId);
-    if (track?.armed) {
+    if (!track) return;
+    if (track.armed) {
       if (this.recording()) {
         void this.stopRecording();
       }
       this.audio.disableMic();
     }
-    const assetIds = new Set(track?.clips.map((c) => c.assetId) ?? []);
+    this.recordUndo(`Remove ${track.name}`);
     this.selection.clearWhere(
       (s) =>
         (s.kind === "clip" && s.trackId === trackId) ||
@@ -723,9 +1115,7 @@ export class ProjectController {
     this.closeFx(trackId);
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
     this.audio.commands.setTrackActive(trackId, false);
-    for (const assetId of assetIds) {
-      this.releaseUnusedAsset(assetId);
-    }
+    this.gcUnusedAssets();
   }
 
   selectedClipId(): number | null {
@@ -765,21 +1155,14 @@ export class ProjectController {
     });
   }
 
-  private releaseUnusedAsset(assetId: number): void {
-    const stillUsed = this.tracks.some((t) => t.clips.some((c) => c.assetId === assetId));
-    if (!stillUsed) {
-      this.assets.delete(assetId);
-      this.audio.freeAsset(assetId);
-    }
-  }
-
   removeClip(trackId: number, clipId: number): boolean {
     const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
     if (!clip) return false;
+    this.recordUndo(`Remove ${clip.name}`);
     this.setTracks((t) => t.id === trackId, "clips", (clips) => clips.filter((c) => c.id !== clipId));
     this.selection.clearWhere((s) => s.kind === "clip" && s.trackId === trackId && s.clipId === clipId);
     this.audio.commands.removeClip(trackId, clipId);
-    this.releaseUnusedAsset(clip.assetId);
+    this.gcUnusedAssets();
     this.setStatusText(`Removed ${clip.name}`);
     return true;
   }
@@ -952,39 +1335,45 @@ export class ProjectController {
   addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (chain.includes(pluginId)) return false;
-    const nextChain: FxPluginId[] = [...chain, pluginId];
-    if (pluginId === "eq") {
-      this.resetEqDisabled(targetId, true);
-    } else if (pluginId === "comp") {
-      this.resetCompState(targetId, true);
-    } else {
-      this.resetAirState(targetId, true);
-    }
-    this.setFxChain(targetId, nextChain);
     const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
-    this.setStatusText(`Added ${meta ? meta.name : pluginId}`);
+    const label = `Add ${meta ? meta.name : pluginId}`;
+    this.runHistoryTx(label, () => {
+      const nextChain: FxPluginId[] = [...chain, pluginId];
+      if (pluginId === "eq") {
+        this.resetEqDisabled(targetId, true);
+      } else if (pluginId === "comp") {
+        this.resetCompState(targetId, true);
+      } else {
+        this.resetAirState(targetId, true);
+      }
+      this.setFxChain(targetId, nextChain);
+      this.setStatusText(label);
+    });
     return true;
   }
 
   removeFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (!chain.includes(pluginId)) return false;
-    const nextChain = chain.filter((id) => id !== pluginId);
-    if (pluginId === "eq") {
-      this.resetEqDisabled(targetId, false);
-    } else if (pluginId === "comp") {
-      this.resetCompState(targetId, false);
-    } else {
-      this.resetAirState(targetId, false);
-    }
-    this.setFxChain(targetId, nextChain);
-    this.selection.clearWhere(
-      (s) =>
-        (s.kind === "fx-slot" && s.targetId === targetId && s.pluginId === pluginId) ||
-        (pluginId === "eq" && s.kind === "eq-band" && s.targetId === targetId),
-    );
     const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
-    this.setStatusText(`Removed ${meta ? meta.name : pluginId}`);
+    const label = `Remove ${meta ? meta.name : pluginId}`;
+    this.runHistoryTx(label, () => {
+      const nextChain = chain.filter((id) => id !== pluginId);
+      if (pluginId === "eq") {
+        this.resetEqDisabled(targetId, false);
+      } else if (pluginId === "comp") {
+        this.resetCompState(targetId, false);
+      } else {
+        this.resetAirState(targetId, false);
+      }
+      this.setFxChain(targetId, nextChain);
+      this.selection.clearWhere(
+        (s) =>
+          (s.kind === "fx-slot" && s.targetId === targetId && s.pluginId === pluginId) ||
+          (pluginId === "eq" && s.kind === "eq-band" && s.targetId === targetId),
+      );
+      this.setStatusText(label);
+    });
     return true;
   }
 
@@ -993,6 +1382,7 @@ export class ProjectController {
     const idx = chain.indexOf(pluginId);
     const nextIdx = idx + delta;
     if (idx < 0 || nextIdx < 0 || nextIdx >= chain.length) return;
+    this.recordUndo("Reorder FX");
     const swapped = chain[nextIdx]!;
     chain[nextIdx] = pluginId;
     chain[idx] = swapped;
@@ -1011,6 +1401,9 @@ export class ProjectController {
       hiFreq: Math.max(0, Math.min(100, patch.hiFreq ?? cur.hiFreq)),
       mix: Math.max(0, Math.min(100, patch.mix ?? cur.mix)),
     };
+    if (compEqual(cur, next)) return;
+    const isToggle = next.enabled !== cur.enabled || next.mode !== cur.mode || next.analog !== cur.analog;
+    this.recordUndo("Adjust CLA-2A", isToggle ? undefined : `comp:${targetId}:knob`);
     if (targetId === MASTER_TRACK_ID) {
       this.setMasterComp(next);
     } else {
@@ -1031,7 +1424,9 @@ export class ProjectController {
   applyCompPreset(targetId: number, presetName: string): void {
     const preset = COMP_PRESETS.find((p) => p.name === presetName);
     if (!preset) return;
-    this.setCompParams(targetId, { enabled: true, ...preset.state });
+    this.runHistoryTx(`CLA-2A Preset: ${preset.name}`, () => {
+      this.setCompParams(targetId, { enabled: true, ...preset.state });
+    });
   }
 
   setAirParams(targetId: number, patch: Partial<TrackAirState>): void {
@@ -1046,6 +1441,9 @@ export class ProjectController {
       trimDb: clampTrim(patch.trimDb ?? cur.trimDb),
       linked: patch.linked ?? cur.linked,
     };
+    if (airDspEqual(cur, next) && cur.linked === next.linked) return;
+    const isToggle = next.enabled !== cur.enabled || next.linked !== cur.linked;
+    this.recordUndo("Adjust Fresh Air", isToggle ? undefined : `air:${targetId}:knob`);
     if (targetId === MASTER_TRACK_ID) {
       this.setMasterAir(next);
     } else {
@@ -1064,10 +1462,15 @@ export class ProjectController {
   applyAirPreset(targetId: number, presetName: string): void {
     const preset = AIR_PRESETS.find((p) => p.name === presetName);
     if (!preset) return;
-    this.setAirParams(targetId, { enabled: true, ...preset.state });
+    this.runHistoryTx(`Fresh Air Preset: ${preset.name}`, () => {
+      this.setAirParams(targetId, { enabled: true, ...preset.state });
+    });
   }
 
   setEqEnabled(targetId: number, enabled: boolean): void {
+    const cur = this.getEqState(targetId);
+    if (!cur || cur.enabled === enabled) return;
+    this.recordUndo("Toggle Pro-EQ");
     if (targetId === MASTER_TRACK_ID) {
       this.setMasterEq("enabled", enabled);
     } else {
@@ -1077,7 +1480,10 @@ export class ProjectController {
   }
 
   setEqOutputGainDb(targetId: number, db: number): void {
+    const cur = this.getEqState(targetId);
     const clamped = Math.max(-24, Math.min(24, Math.round(db * 10) / 10));
+    if (!cur || cur.outputGainDb === clamped) return;
+    this.recordUndo("Pro-EQ Output", `eq:${targetId}:out`);
     if (targetId === MASTER_TRACK_ID) {
       this.setMasterEq("outputGainDb", clamped);
     } else {
@@ -1102,6 +1508,14 @@ export class ProjectController {
       gainDb: Math.max(-30, Math.min(30, patch.gainDb ?? cur.gainDb)),
       q: Math.max(0.1, Math.min(18.0, patch.q ?? cur.q)),
     };
+    if (eqBandEqual(cur, next)) return;
+
+    const discrete =
+      next.enabled !== cur.enabled ||
+      next.bypassed !== cur.bypassed ||
+      next.filterType !== cur.filterType ||
+      next.slope !== cur.slope;
+    this.recordUndo(`Adjust EQ Band ${bandIdx + 1}`, discrete ? undefined : `eq:${targetId}:band:${bandIdx}`);
 
     if (targetId === MASTER_TRACK_ID) {
       this.setMasterEq("bands", bandIdx, next);
@@ -1134,14 +1548,16 @@ export class ProjectController {
     if (!eq) return null;
     const slot = eq.bands.find((b) => !b.enabled);
     if (!slot) return null;
-    this.setEqBand(targetId, slot.index, {
-      enabled: true,
-      bypassed: false,
-      filterType,
-      slope,
-      freqHz,
-      gainDb,
-      q,
+    this.runHistoryTx(`Add EQ Band ${slot.index + 1}`, () => {
+      this.setEqBand(targetId, slot.index, {
+        enabled: true,
+        bypassed: false,
+        filterType,
+        slope,
+        freqHz,
+        gainDb,
+        q,
+      });
     });
     return slot.index;
   }
@@ -1149,49 +1565,62 @@ export class ProjectController {
   deleteEqBand(targetId: number, bandIdx: number): boolean {
     const band = this.getEqState(targetId)?.bands[bandIdx];
     if (!band || !band.enabled) return false;
-    this.setEqBand(targetId, bandIdx, { enabled: false, bypassed: false });
-    this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId && s.bandIdx === bandIdx);
-    this.setStatusText(`Removed EQ Band ${bandIdx + 1}`);
+    this.runHistoryTx(`Delete EQ Band ${bandIdx + 1}`, () => {
+      this.setEqBand(targetId, bandIdx, { enabled: false, bypassed: false });
+      this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId && s.bandIdx === bandIdx);
+      this.setStatusText(`Removed EQ Band ${bandIdx + 1}`);
+    });
     return true;
   }
 
   applyEqPreset(targetId: number, presetName: string): void {
     const preset = EQ_PRESETS.find((p) => p.name === presetName);
     if (!preset) return;
-    for (let i = 0; i < MAX_EQ_BANDS; i++) {
-      const pBand = preset.bands[i];
-      if (pBand) {
-        this.setEqBand(targetId, i, {
-          enabled: true,
-          bypassed: false,
-          filterType: pBand.filterType,
-          slope: pBand.slope,
-          freqHz: pBand.freqHz,
-          gainDb: pBand.gainDb,
-          q: pBand.q,
-        });
-      } else {
-        this.setEqBand(targetId, i, { enabled: false, bypassed: false });
+    this.runHistoryTx(`EQ Preset: ${preset.name}`, () => {
+      for (let i = 0; i < MAX_EQ_BANDS; i++) {
+        const pBand = preset.bands[i];
+        if (pBand) {
+          this.setEqBand(targetId, i, {
+            enabled: true,
+            bypassed: false,
+            filterType: pBand.filterType,
+            slope: pBand.slope,
+            freqHz: pBand.freqHz,
+            gainDb: pBand.gainDb,
+            q: pBand.q,
+          });
+        } else {
+          this.setEqBand(targetId, i, { enabled: false, bypassed: false });
+        }
       }
-    }
-    this.setEqEnabled(targetId, true);
-    if (preset.bands.length > 0) {
-      this.selectEqBand(targetId, 0);
-    } else {
-      this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId);
-    }
+      this.setEqEnabled(targetId, true);
+      if (preset.bands.length > 0) {
+        this.selectEqBand(targetId, 0);
+      } else {
+        this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId);
+      }
+    });
   }
 
   renameTrack(trackId: number, name: string): void {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track || track.name === name) return;
+    this.recordUndo("Rename Track", `track:${trackId}:name`);
     this.setTracks((t) => t.id === trackId, "name", name);
   }
 
   setTrackGainDb(trackId: number, db: number): void {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track || track.gainDb === db) return;
+    this.recordUndo(`Track Volume (${track.name})`, `track:${trackId}:gain`);
     this.setTracks((t) => t.id === trackId, "gainDb", db);
     this.audio.commands.setTrackGainDb(trackId, db);
   }
 
   setTrackPan(trackId: number, pan: number): void {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track || track.pan === pan) return;
+    this.recordUndo(`Track Pan (${track.name})`, `track:${trackId}:pan`);
     this.setTracks((t) => t.id === trackId, "pan", pan);
     this.audio.commands.setTrackPan(trackId, pan);
   }
@@ -1199,6 +1628,7 @@ export class ProjectController {
   toggleTrackMute(trackId: number): void {
     const track = this.tracks.find((t) => t.id === trackId);
     if (!track) return;
+    this.recordUndo(`Toggle Mute (${track.name})`);
     const next = !track.muted;
     this.setTracks((t) => t.id === trackId, "muted", next);
     this.audio.commands.setTrackMute(trackId, next);
@@ -1207,6 +1637,7 @@ export class ProjectController {
   toggleTrackSolo(trackId: number): void {
     const track = this.tracks.find((t) => t.id === trackId);
     if (!track) return;
+    this.recordUndo(`Toggle Solo (${track.name})`);
     const next = !track.solo;
     this.setTracks((t) => t.id === trackId, "solo", next);
     this.audio.commands.setTrackSolo(trackId, next);
@@ -1214,54 +1645,78 @@ export class ProjectController {
 
   moveClip(trackId: number, clipId: number, newStartSample: number): void {
     const start = Math.max(0, Math.round(newStartSample));
-    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "startSample", start);
     const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
-    if (clip) {
-      this.audio.commands.upsertClip(
-        trackId,
-        clip.id,
-        clip.assetId,
-        clip.startSample,
-        clip.offsetSample,
-        clip.lengthSamples,
-        clip.gainDb,
-      );
-    }
+    if (!clip || clip.startSample === start) return;
+    this.recordUndo(`Move ${clip.name}`, `clip:${trackId}:${clipId}:move`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "startSample", start);
+    this.audio.commands.upsertClip(
+      trackId,
+      clip.id,
+      clip.assetId,
+      start,
+      clip.offsetSample,
+      clip.lengthSamples,
+      clip.gainDb,
+    );
   }
 
   async importFiles(files: FileList | File[], targetTrackId?: number, startSample = 0): Promise<void> {
     await this.ensureAudioReady();
     const list = Array.from(files);
+    if (list.length === 0) return;
+
+    const decoded: { fileName: string; trackHint?: number; asset: DecodedAsset }[] = [];
     for (let i = 0; i < list.length; i++) {
       const file = list[i]!;
       this.setStatusText(`Decoding ${file.name}...`);
       try {
         const asset = await this.audio.importAudioFile(file);
-        this.assets.set(asset.id, asset);
-        let trackId = targetTrackId !== undefined && i === 0 ? targetTrackId : undefined;
-        if (trackId === undefined) {
-          const emptyTrack = this.tracks.find((t) => t.clips.length === 0);
-          trackId = emptyTrack ? emptyTrack.id : (this.addTrack(file.name.replace(/\.[^.]+$/, "")) ?? 0);
-        }
-        this.addClipToTrack(trackId, asset, startSample);
-        this.setLoopRange(0, Math.max(this.loopEndSample(), startSample + asset.lengthSamples));
-        this.setStatusText(`Loaded ${file.name} (${(asset.lengthSamples / asset.sampleRate).toFixed(1)}s)`);
+        decoded.push({
+          fileName: file.name,
+          trackHint: targetTrackId !== undefined && i === 0 ? targetTrackId : undefined,
+          asset,
+        });
       } catch (err) {
         this.setStatusText(`Failed to decode ${file.name}: ${String(err)}`);
       }
     }
+    if (decoded.length === 0) return;
+
+    const label = decoded.length === 1 ? `Import ${decoded[0]!.fileName}` : `Import ${decoded.length} Audio Files`;
+    this.runHistoryTx(label, () => {
+      let maxEnd = this.loopEndSample();
+      for (const item of decoded) {
+        this.assets.set(item.asset.id, item.asset);
+        let trackId = item.trackHint;
+        if (trackId === undefined || !this.tracks.some((t) => t.id === trackId)) {
+          const emptyTrack = this.tracks.find((t) => t.clips.length === 0);
+          trackId = emptyTrack ? emptyTrack.id : (this.addTrack(item.fileName.replace(/\.[^.]+$/, "")) ?? 0);
+        }
+        this.addClipToTrack(trackId, item.asset, startSample);
+        maxEnd = Math.max(maxEnd, startSample + item.asset.lengthSamples);
+      }
+      this.setLoopRange(0, maxEnd);
+      if (decoded.length === 1) {
+        const a = decoded[0]!.asset;
+        this.setStatusText(`Loaded ${decoded[0]!.fileName} (${(a.lengthSamples / a.sampleRate).toFixed(1)}s)`);
+      } else {
+        this.setStatusText(`Loaded ${decoded.length} audio files`);
+      }
+    });
   }
 
   async loadDemoBeat(): Promise<void> {
     await this.ensureAudioReady();
     this.setStatusText("Synthesizing 4-bar demo beat...");
     const asset = await this.audio.createDemoBeat(this.bpm());
-    this.assets.set(asset.id, asset);
-    const beatTrack = this.tracks[0] ?? null;
-    const trackId = beatTrack ? beatTrack.id : (this.addTrack("Beat") ?? 0);
-    this.addClipToTrack(trackId, asset, 0);
-    this.setLoopRange(0, asset.lengthSamples);
-    this.setStatusText(`Loaded ${asset.name} — press Space to play`);
+    this.runHistoryTx("Load Demo Beat", () => {
+      this.assets.set(asset.id, asset);
+      const beatTrack = this.tracks[0] ?? null;
+      const trackId = beatTrack ? beatTrack.id : (this.addTrack("Beat") ?? 0);
+      this.addClipToTrack(trackId, asset, 0);
+      this.setLoopRange(0, asset.lengthSamples);
+      this.setStatusText(`Loaded ${asset.name} — press Space to play`);
+    });
   }
 
   private addClipToTrack(

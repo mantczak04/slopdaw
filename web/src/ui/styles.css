@@ -88,9 +88,14 @@ body,
   transition: background 0.1s, border-color 0.1s;
 }
 
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--bg-3);
   border-color: #3d485e;
+}
+
+.btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
 }
 
 .btn.active {
