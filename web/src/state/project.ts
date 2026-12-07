@@ -6,16 +6,27 @@ import {
   EQ_PRESETS,
   EqFilterType,
   EqSlope,
+  formatFreq,
   MAX_EQ_BANDS,
   type EqBandState,
   type TrackEqState,
 } from "../audio/eqMath";
 import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS } from "../audio/sab";
+import { SelectionManager, type Selectable } from "./selection";
 
-export interface ClipRef {
+export interface ClipSelection extends Selectable {
+  readonly kind: "clip";
   readonly trackId: number;
   readonly clipId: number;
 }
+
+export interface EqBandSelection extends Selectable {
+  readonly kind: "eq-band";
+  readonly targetId: number;
+  readonly bandIdx: number;
+}
+
+export type ProjectSelection = ClipSelection | EqBandSelection;
 
 export interface ClipState {
   readonly id: number;
@@ -68,8 +79,7 @@ export class ProjectController {
   readonly fxZOrder: () => readonly number[];
   private readonly setFxZOrder: (v: readonly number[]) => void;
 
-  readonly selectedClip: () => ClipRef | null;
-  private readonly setSelectedClipSignal: (v: ClipRef | null) => void;
+  readonly selection: SelectionManager<ProjectSelection>;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -134,10 +144,6 @@ export class ProjectController {
     this.fxZOrder = fxZOrder;
     this.setFxZOrder = setFxZOrder;
 
-    const [selectedClip, setSelectedClipSignal] = createSignal<ClipRef | null>(null);
-    this.selectedClip = selectedClip;
-    this.setSelectedClipSignal = setSelectedClipSignal;
-
     const [bpm, setBpm] = createSignal(120);
     this.bpm = bpm;
     this.setBpmSignal = setBpm;
@@ -168,6 +174,18 @@ export class ProjectController {
     const [statusText, setStatusText] = createSignal("Ready — drop an audio file or load Demo Beat");
     this.statusText = statusText;
     this.setStatusText = setStatusText;
+
+    this.selection = new SelectionManager<ProjectSelection>({
+      onSelect: (item) => {
+        const hint = item.remove ? " — press Delete to remove" : "";
+        this.setStatusText(`Selected ${item.label}${hint}`);
+      },
+      onClear: () => {
+        if (this.statusText().startsWith("Selected ")) {
+          this.setStatusText("Ready");
+        }
+      },
+    });
   }
 
   private syncedOnce = false;
@@ -304,9 +322,9 @@ export class ProjectController {
   removeTrack(trackId: number): void {
     const track = this.tracks.find((t) => t.id === trackId);
     const assetIds = new Set(track?.clips.map((c) => c.assetId) ?? []);
-    if (this.selectedClip()?.trackId === trackId) {
-      this.setSelectedClipSignal(null);
-    }
+    this.selection.clearWhere(
+      (s) => (s.kind === "clip" && s.trackId === trackId) || (s.kind === "eq-band" && s.targetId === trackId),
+    );
     this.closeFx(trackId);
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
     this.audio.commands.setTrackActive(trackId, false);
@@ -315,17 +333,41 @@ export class ProjectController {
     }
   }
 
+  selectedClipId(): number | null {
+    const sel = this.selection.current();
+    return sel?.kind === "clip" ? sel.clipId : null;
+  }
+
+  selectedEqBand(targetId: number): number | null {
+    const sel = this.selection.current();
+    return sel?.kind === "eq-band" && sel.targetId === targetId ? sel.bandIdx : null;
+  }
+
   selectClip(trackId: number, clipId: number): void {
     const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
     if (!clip) return;
-    this.setSelectedClipSignal({ trackId, clipId });
-    this.setStatusText(`Selected ${clip.name} — press Delete to remove`);
+    this.selection.select({
+      kind: "clip",
+      key: `${trackId}:${clipId}`,
+      label: clip.name,
+      trackId,
+      clipId,
+      remove: () => this.removeClip(trackId, clipId),
+    });
   }
 
-  clearClipSelection(): void {
-    if (this.selectedClip() !== null) {
-      this.setSelectedClipSignal(null);
-    }
+  selectEqBand(targetId: number, bandIdx: number): void {
+    const band = this.getEqState(targetId)?.bands[bandIdx];
+    if (!band || !band.enabled) return;
+    this.focusFx(targetId);
+    this.selection.select({
+      kind: "eq-band",
+      key: `${targetId}:${bandIdx}`,
+      label: `EQ Band ${bandIdx + 1} (${formatFreq(band.freqHz)})`,
+      targetId,
+      bandIdx,
+      remove: () => this.deleteEqBand(targetId, bandIdx),
+    });
   }
 
   private releaseUnusedAsset(assetId: number): void {
@@ -340,10 +382,7 @@ export class ProjectController {
     const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
     if (!clip) return false;
     this.setTracks((t) => t.id === trackId, "clips", (clips) => clips.filter((c) => c.id !== clipId));
-    const sel = this.selectedClip();
-    if (sel && sel.trackId === trackId && sel.clipId === clipId) {
-      this.setSelectedClipSignal(null);
-    }
+    this.selection.clearWhere((s) => s.kind === "clip" && s.trackId === trackId && s.clipId === clipId);
     this.audio.commands.removeClip(trackId, clipId);
     this.releaseUnusedAsset(clip.assetId);
     this.setStatusText(`Removed ${clip.name}`);
@@ -386,6 +425,7 @@ export class ProjectController {
     const target = targetId ?? this.focusedFxTarget();
     if (target === null) return;
     if (!this.openFxTargets().includes(target)) return;
+    this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === target);
     this.setOpenFxTargets(this.openFxTargets().filter((id) => id !== target));
     const nextZ = this.fxZOrder().filter((id) => id !== target);
     this.setFxZOrder(nextZ);
@@ -494,13 +534,18 @@ export class ProjectController {
     return slot.index;
   }
 
-  deleteEqBand(targetId: number, bandIdx: number): void {
+  deleteEqBand(targetId: number, bandIdx: number): boolean {
+    const band = this.getEqState(targetId)?.bands[bandIdx];
+    if (!band || !band.enabled) return false;
     this.setEqBand(targetId, bandIdx, { enabled: false, bypassed: false });
+    this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId && s.bandIdx === bandIdx);
+    this.setStatusText(`Removed EQ Band ${bandIdx + 1}`);
+    return true;
   }
 
-  applyEqPreset(targetId: number, presetName: string): number | null {
+  applyEqPreset(targetId: number, presetName: string): void {
     const preset = EQ_PRESETS.find((p) => p.name === presetName);
-    if (!preset) return null;
+    if (!preset) return;
     for (let i = 0; i < MAX_EQ_BANDS; i++) {
       const pBand = preset.bands[i];
       if (pBand) {
@@ -518,7 +563,11 @@ export class ProjectController {
       }
     }
     this.setEqEnabled(targetId, true);
-    return preset.bands.length > 0 ? 0 : null;
+    if (preset.bands.length > 0) {
+      this.selectEqBand(targetId, 0);
+    } else {
+      this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === targetId);
+    }
   }
 
   renameTrack(trackId: number, name: string): void {

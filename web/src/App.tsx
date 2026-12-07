@@ -140,7 +140,7 @@ export default function App() {
           loopEnabled: project.loopEnabled(),
           loopStartSample: project.loopStartSample(),
           loopEndSample: project.loopEndSample(),
-          selectedClipId: project.selectedClip()?.clipId ?? null,
+          selectedClipId: project.selectedClipId(),
         },
         project.tracks,
         (assetId) => project.assets.get(assetId)?.peaks,
@@ -173,14 +173,10 @@ export default function App() {
       } else if (e.key === "c" || e.key === "C") {
         project.toggleMetronome();
       } else if (e.key === "Delete" || e.key === "Backspace") {
-        const sel = project.selectedClip();
-        if (sel) {
+        if (project.selection.removeSelected()) {
           e.preventDefault();
-          if (dragClip && dragClip.trackId === sel.trackId && dragClip.clipId === sel.clipId) {
-            dragClip = null;
-          }
+          dragClip = null;
           setClipMenu(null);
-          project.removeClip(sel.trackId, sel.clipId);
         }
       } else if (e.key === "Escape") {
         if (clipMenu()) {
@@ -188,7 +184,7 @@ export default function App() {
         } else if (project.focusedFxTarget() !== null) {
           project.closeFx();
         } else {
-          project.clearClipSelection();
+          project.selection.clear();
         }
       }
     };
@@ -289,7 +285,7 @@ export default function App() {
       return;
     }
 
-    project.clearClipSelection();
+    project.selection.clear();
     void project.seek(coords.sample);
   };
 
@@ -659,7 +655,7 @@ export default function App() {
         <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
         <span>{project.statusText()}</span>
         <div class="spacer" />
-        <span>Space: Play · Enter: RTZ · Del: Delete Clip · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+        <span>Space: Play · Enter: RTZ · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
       </footer>
     </div>
   );

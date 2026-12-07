@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   BAND_COLORS,
   bandUsesGain,
@@ -63,8 +63,6 @@ export interface ProEqViewProps {
   eq: TrackEqState;
   rangeDb: number;
   analyzerMode: AnalyzerMode;
-  selectedBandIdx: number | null;
-  onSelectBand: (idx: number | null) => void;
   onRegisterRenderTick: (tick: (() => void) | null) => void;
 }
 
@@ -89,26 +87,17 @@ export function ProEqView(props: ProEqViewProps) {
   } | null = null;
 
   const enabledBands = createMemo(() => props.eq.bands.filter((b) => b.enabled));
-
-  // Auto-select first enabled band when switching tracks or applying a preset if current selection is disabled.
-  createEffect(() => {
-    const sel = props.selectedBandIdx;
-    const eq = props.eq;
-    if (sel !== null && !eq.bands[sel]?.enabled) {
-      const first = eq.bands.find((b) => b.enabled);
-      props.onSelectBand(first ? first.index : null);
-    }
-  });
+  const selectedBandIdx = () => props.project.selectedEqBand(props.targetId);
 
   const selectedBand = createMemo<EqBandState | undefined>(() => {
-    const sel = props.selectedBandIdx;
+    const sel = selectedBandIdx();
     if (sel === null) return undefined;
     const b = props.eq.bands[sel];
     return b?.enabled ? b : undefined;
   });
 
   const inspectedBand = createMemo<EqBandState | undefined>(() => {
-    const idx = draggingBandIdx() ?? hoveredBandIdx() ?? props.selectedBandIdx;
+    const idx = draggingBandIdx() ?? hoveredBandIdx() ?? selectedBandIdx();
     if (idx === null) return undefined;
     const b = props.eq.bands[idx];
     return b?.enabled ? b : undefined;
@@ -134,7 +123,7 @@ export function ProEqView(props: ProEqViewProps) {
         props.project.audio.telemetry,
         props.eq,
         props.project.audio.sampleRate,
-        props.selectedBandIdx,
+        selectedBandIdx(),
         hoveredBandIdx(),
         props.rangeDb,
         props.analyzerMode,
@@ -144,6 +133,11 @@ export function ProEqView(props: ProEqViewProps) {
 
     const onMouseMove = (e: MouseEvent) => {
       if (!activeDrag) return;
+      if (!props.eq.bands[activeDrag.bandIdx]?.enabled) {
+        activeDrag = null;
+        setDraggingBandIdx(null);
+        return;
+      }
       const w = Math.max(100, stageW());
       const h = Math.max(80, stageH());
       const fine = e.shiftKey ? 0.2 : 1.0;
@@ -221,7 +215,13 @@ export function ProEqView(props: ProEqViewProps) {
 
     const idx = props.project.createEqBand(props.targetId, freq, setGain, type, Math.SQRT1_2, slope);
     if (idx !== null) {
-      props.onSelectBand(idx);
+      props.project.selectEqBand(props.targetId, idx);
+    }
+  };
+
+  const handleStageMouseDown = (e: MouseEvent) => {
+    if (e.button === 0) {
+      props.project.selection.clear();
     }
   };
 
@@ -229,7 +229,7 @@ export function ProEqView(props: ProEqViewProps) {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    props.onSelectBand(b.index);
+    props.project.selectEqBand(props.targetId, b.index);
     setDraggingBandIdx(b.index);
     activeDrag = {
       bandIdx: b.index,
@@ -243,7 +243,7 @@ export function ProEqView(props: ProEqViewProps) {
   };
 
   const handleStageWheel = (e: WheelEvent) => {
-    const targetBand = hoveredBandIdx() ?? props.selectedBandIdx;
+    const targetBand = hoveredBandIdx() ?? selectedBandIdx();
     if (targetBand === null) return;
     const band = props.eq.bands[targetBand];
     if (!band || !band.enabled) return;
@@ -268,7 +268,7 @@ export function ProEqView(props: ProEqViewProps) {
     const defaultFreqs = [100, 350, 1000, 3200, 8000, 60, 500, 12000];
     const f = defaultFreqs[count % defaultFreqs.length] ?? 1000;
     const idx = props.project.createEqBand(props.targetId, f, 0, EqFilterType.Bell, 1.0);
-    if (idx !== null) props.onSelectBand(idx);
+    if (idx !== null) props.project.selectEqBand(props.targetId, idx);
   };
 
   return (
@@ -276,6 +276,7 @@ export function ProEqView(props: ProEqViewProps) {
       <div
         class="eq-stage"
         ref={stageEl}
+        onMouseDown={handleStageMouseDown}
         onDblClick={handleStageDblClick}
         onWheel={handleStageWheel}
       >
@@ -326,7 +327,7 @@ export function ProEqView(props: ProEqViewProps) {
             {(band) => {
               const pos = () => bandPos(band);
               const color = BAND_COLORS[band.index % BAND_COLORS.length]!;
-              const isSelected = () => props.selectedBandIdx === band.index;
+              const isSelected = () => selectedBandIdx() === band.index;
               const isHovered = () => hoveredBandIdx() === band.index;
               const zeroY = () => dbToNorm(0, props.rangeDb) * stageH();
 
@@ -421,11 +422,11 @@ export function ProEqView(props: ProEqViewProps) {
               const color = BAND_COLORS[band.index % BAND_COLORS.length]!;
               return (
                 <button
-                  class={`band-pill ${props.selectedBandIdx === band.index ? "selected" : ""} ${
+                  class={`band-pill ${selectedBandIdx() === band.index ? "selected" : ""} ${
                     band.bypassed ? "bypassed" : ""
                   }`}
                   style={{ "--band-col": color }}
-                  onClick={() => props.onSelectBand(band.index)}
+                  onClick={() => props.project.selectEqBand(props.targetId, band.index)}
                   title={`Band ${band.index + 1}: ${formatFreq(band.freqHz)}`}
                 >
                   <span class="band-pill-dot" style={{ background: color }} />
@@ -443,7 +444,11 @@ export function ProEqView(props: ProEqViewProps) {
 
         <Show
           when={selectedBand()}
-          fallback={<div class="eq-bar-hint">Select or double-click canvas to edit a band · Drag node · Scroll for Q · Right-click to delete</div>}
+          fallback={
+            <div class="eq-bar-hint">
+              Click or double-click curve to add/select a band · Drag node · Scroll for Q · Del or Right-click to delete
+            </div>
+          }
         >
           {(bandAccessor) => {
             const b = () => bandAccessor();
@@ -534,7 +539,7 @@ export function ProEqView(props: ProEqViewProps) {
 
                 <button
                   class="mini-btn"
-                  title="Delete Band (Right-click node)"
+                  title="Delete Band (Del / Right-click)"
                   onClick={() => props.project.deleteEqBand(props.targetId, b().index)}
                 >
                   ×

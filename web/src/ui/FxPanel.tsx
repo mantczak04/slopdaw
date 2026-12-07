@@ -49,7 +49,6 @@ export function FxPanel(props: FxPanelProps) {
 
   const [rangeDb, setRangeDb] = createSignal<number>(12);
   const [analyzerMode, setAnalyzerMode] = createSignal<AnalyzerMode>("both");
-  const [selectedBandIdx, setSelectedBandIdx] = createSignal<number | null>(null);
 
   let cleanupWindowAction: (() => void) | null = null;
 
@@ -179,9 +178,9 @@ export function FxPanel(props: FxPanelProps) {
           onChange={(e) => {
             const val = e.currentTarget.value;
             if (val) {
-              const firstIdx = props.project.applyEqPreset(props.targetId, val);
-              setSelectedBandIdx(firstIdx);
+              props.project.applyEqPreset(props.targetId, val);
               e.currentTarget.value = "";
+              e.currentTarget.blur();
             }
           }}
         >
@@ -244,8 +243,6 @@ export function FxPanel(props: FxPanelProps) {
             eq={eqAccessor()}
             rangeDb={rangeDb()}
             analyzerMode={props.isFocused ? analyzerMode() : "off"}
-            selectedBandIdx={selectedBandIdx()}
-            onSelectBand={setSelectedBandIdx}
             onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
           />
         )}
