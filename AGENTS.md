@@ -16,7 +16,7 @@ Read these before making changes:
 
 ## Status
 
-**M0** (workspace, `scripts/check.sh`, CI) and **M1 / v0.1 MVP** (Rust/WASM SIMD128 `AudioWorklet` engine, SAB ring buffers, audio import + demo beat, multi-track volume/pan/mute/solo, WebGPU waveform timeline + playhead + meters) are implemented. Next milestone (**M2**): raw mic recording, latency compensation, clip trim/split/fade, undo/redo, OPFS autosave.
+**M0** (workspace, `scripts/check.sh`, CI) and **M1 / v0.1 MVP** (Rust/WASM SIMD128 `AudioWorklet` engine, SAB ring buffers, audio import + demo beat, multi-track volume/pan/mute/solo, WebGPU waveform timeline + playhead + meters) plus **Pro-EQ** (8-band Cytomic SVF parametric EQ + 2048-pt live Pre/Post FFT spectrum per track & master, WebGPU shader + FabFilter Pro-Q 3–style editor) are implemented. Next milestone (**M2**): raw mic recording, latency compensation, clip trim/split/fade, undo/redo, OPFS autosave.
 
 ## Stack
 

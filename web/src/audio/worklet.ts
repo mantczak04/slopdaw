@@ -43,6 +43,20 @@ interface EngineWasmExports {
     gainDb: number,
   ): number;
   engine_remove_clip(trackId: number, clipId: number): void;
+  engine_set_eq_enabled(targetId: number, enabled: number): void;
+  engine_set_eq_output_gain_db(targetId: number, db: number): void;
+  engine_set_eq_band(
+    targetId: number,
+    bandIdx: number,
+    enabled: number,
+    bypassed: number,
+    filterType: number,
+    slope: number,
+    freqHz: number,
+    gainDb: number,
+    q: number,
+  ): void;
+  engine_set_analyzer_target(targetId: number): void;
   engine_process(numSamples: number): void;
 }
 
@@ -166,6 +180,28 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
         break;
       case CmdKind.RemoveClip:
         w.engine_remove_clip(u[b + 1] ?? 0, u[b + 2] ?? 0);
+        break;
+      case CmdKind.SetEqEnabled:
+        w.engine_set_eq_enabled(u[b + 1] ?? 0, u[b + 2] ?? 0);
+        break;
+      case CmdKind.SetEqOutputGain:
+        w.engine_set_eq_output_gain_db(u[b + 1] ?? 0, f[b + 2] ?? 0);
+        break;
+      case CmdKind.SetEqBand:
+        w.engine_set_eq_band(
+          u[b + 1] ?? 0,
+          u[b + 2] ?? 0,
+          u[b + 3] ?? 0,
+          u[b + 4] ?? 0,
+          u[b + 5] ?? 0,
+          u[b + 6] ?? 0,
+          f[b + 7] ?? 1000,
+          f[b + 8] ?? 0,
+          f[b + 9] ?? Math.SQRT1_2,
+        );
+        break;
+      case CmdKind.SetAnalyzerTarget:
+        w.engine_set_analyzer_target(u[b + 1] ?? 0);
         break;
     }
   }

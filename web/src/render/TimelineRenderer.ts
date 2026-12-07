@@ -1,5 +1,6 @@
 import { selectPeakLevel, type PeakPyramid } from "../audio/peaks";
 import type { TrackState } from "../state/project";
+import { getSharedGpuDevice } from "./gpu";
 
 export const TRACK_HEIGHT_PX = 96;
 
@@ -96,61 +97,58 @@ export class TimelineRenderer {
   }
 
   async init(): Promise<"WebGPU" | "Canvas2D"> {
-    if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) {
+    const device = await getSharedGpuDevice();
+    if (device) {
       try {
-        const adapter = await navigator.gpu.requestAdapter();
-        if (adapter) {
-          const device = await adapter.requestDevice();
-          const ctx = this.canvas.getContext("webgpu");
-          if (ctx) {
-            const format = navigator.gpu.getPreferredCanvasFormat();
-            ctx.configure({ device, format, alphaMode: "opaque" });
+        const ctx = this.canvas.getContext("webgpu");
+        if (ctx) {
+          const format = navigator.gpu.getPreferredCanvasFormat();
+          ctx.configure({ device, format, alphaMode: "opaque" });
 
-            const module = device.createShaderModule({ code: WGSL_QUAD_SHADER });
-            const pipeline = device.createRenderPipeline({
-              layout: "auto",
-              vertex: { module, entryPoint: "vs_main" },
-              fragment: {
-                module,
-                entryPoint: "fs_main",
-                targets: [
-                  {
-                    format,
-                    blend: {
-                      color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-                      alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-                    },
+          const module = device.createShaderModule({ code: WGSL_QUAD_SHADER });
+          const pipeline = device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module, entryPoint: "vs_main" },
+            fragment: {
+              module,
+              entryPoint: "fs_main",
+              targets: [
+                {
+                  format,
+                  blend: {
+                    color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+                    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
                   },
-                ],
-              },
-              primitive: { topology: "triangle-list" },
-            });
-
-            const uniformBuf = device.createBuffer({
-              size: 16,
-              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-            });
-            const storageBuf = device.createBuffer({
-              size: this.quadData.byteLength,
-              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-            });
-            const bindGroup = device.createBindGroup({
-              layout: pipeline.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uniformBuf } },
-                { binding: 1, resource: { buffer: storageBuf } },
+                },
               ],
-            });
+            },
+            primitive: { topology: "triangle-list" },
+          });
 
-            this.device = device;
-            this.gpuCtx = ctx;
-            this.pipeline = pipeline;
-            this.uniformBuf = uniformBuf;
-            this.storageBuf = storageBuf;
-            this.bindGroup = bindGroup;
-            this.backend = "WebGPU";
-            return "WebGPU";
-          }
+          const uniformBuf = device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          });
+          const storageBuf = device.createBuffer({
+            size: this.quadData.byteLength,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          });
+          const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uniformBuf } },
+              { binding: 1, resource: { buffer: storageBuf } },
+            ],
+          });
+
+          this.device = device;
+          this.gpuCtx = ctx;
+          this.pipeline = pipeline;
+          this.uniformBuf = uniformBuf;
+          this.storageBuf = storageBuf;
+          this.bindGroup = bindGroup;
+          this.backend = "WebGPU";
+          return "WebGPU";
         }
       } catch {
         // Fall through to Canvas2D fallback.

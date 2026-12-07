@@ -1,8 +1,13 @@
 export const MAX_TRACKS = 32;
+export const MASTER_TRACK_ID = MAX_TRACKS;
+export const ANALYZER_NONE = 0xffff;
+export const SPECTRUM_BINS = 128;
 export const TELEMETRY_HEADER = 7;
-export const TELEMETRY_LEN = TELEMETRY_HEADER + MAX_TRACKS * 4;
+export const TELEMETRY_SPECTRUM_PRE_OFFSET = TELEMETRY_HEADER + MAX_TRACKS * 4;
+export const TELEMETRY_SPECTRUM_POST_OFFSET = TELEMETRY_SPECTRUM_PRE_OFFSET + SPECTRUM_BINS;
+export const TELEMETRY_LEN = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
 
-export const CMD_RING_CAPACITY = 256;
+export const CMD_RING_CAPACITY = 1024;
 export const CMD_STRIDE_WORDS = 12;
 const HEADER_WORDS = 2; // [writeIdx, readIdx]
 
@@ -20,6 +25,10 @@ export const enum CmdKind {
   SetTrackSolo = 11,
   UpsertClip = 12,
   RemoveClip = 13,
+  SetEqEnabled = 14,
+  SetEqOutputGain = 15,
+  SetEqBand = 16,
+  SetAnalyzerTarget = 17,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -195,6 +204,54 @@ export class CommandRingWriter {
       u[b] = CmdKind.RemoveClip;
       u[b + 1] = trackId >>> 0;
       u[b + 2] = clipId >>> 0;
+    });
+  }
+
+  setEqEnabled(targetId: number, enabled: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetEqEnabled;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = enabled ? 1 : 0;
+    });
+  }
+
+  setEqOutputGainDb(targetId: number, db: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetEqOutputGain;
+      u[b + 1] = targetId >>> 0;
+      f[b + 2] = db;
+    });
+  }
+
+  setEqBand(
+    targetId: number,
+    bandIdx: number,
+    enabled: boolean,
+    bypassed: boolean,
+    filterType: number,
+    slope: number,
+    freqHz: number,
+    gainDb: number,
+    q: number,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetEqBand;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = bandIdx >>> 0;
+      u[b + 3] = enabled ? 1 : 0;
+      u[b + 4] = bypassed ? 1 : 0;
+      u[b + 5] = filterType >>> 0;
+      u[b + 6] = slope >>> 0;
+      f[b + 7] = freqHz;
+      f[b + 8] = gainDb;
+      f[b + 9] = q;
+    });
+  }
+
+  setAnalyzerTarget(targetId: number): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetAnalyzerTarget;
+      u[b + 1] = targetId >>> 0;
     });
   }
 }

@@ -1,7 +1,16 @@
 import { createSignal } from "solid-js";
 import { createStore, type SetStoreFunction } from "solid-js/store";
 import { AudioEngineClient, type DecodedAsset } from "../audio/AudioEngineClient";
-import { MAX_TRACKS } from "../audio/sab";
+import {
+  createDefaultEqState,
+  EQ_PRESETS,
+  EqFilterType,
+  EqSlope,
+  MAX_EQ_BANDS,
+  type EqBandState,
+  type TrackEqState,
+} from "../audio/eqMath";
+import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS } from "../audio/sab";
 
 export interface ClipState {
   readonly id: number;
@@ -22,6 +31,7 @@ export interface TrackState {
   muted: boolean;
   solo: boolean;
   clips: ClipState[];
+  eq: TrackEqState;
 }
 
 const TRACK_COLORS = [
@@ -43,6 +53,12 @@ export class ProjectController {
 
   readonly tracks: readonly TrackState[];
   private readonly setTracks: SetStoreFunction<TrackState[]>;
+
+  readonly masterEq: TrackEqState;
+  private readonly setMasterEq: SetStoreFunction<TrackEqState>;
+
+  readonly fxOpenTarget: () => number | null;
+  private readonly setFxOpenTarget: (v: number | null) => void;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -69,11 +85,39 @@ export class ProjectController {
 
   constructor() {
     const [tracks, setTracks] = createStore<TrackState[]>([
-      { id: 0, name: "Beat", color: TRACK_COLORS[0]!, gainDb: 0, pan: 0, muted: false, solo: false, clips: [] },
-      { id: 1, name: "Lead Vocal", color: TRACK_COLORS[1]!, gainDb: 0, pan: 0, muted: false, solo: false, clips: [] },
+      {
+        id: 0,
+        name: "Beat",
+        color: TRACK_COLORS[0]!,
+        gainDb: 0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        clips: [],
+        eq: createDefaultEqState(),
+      },
+      {
+        id: 1,
+        name: "Lead Vocal",
+        color: TRACK_COLORS[1]!,
+        gainDb: 0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        clips: [],
+        eq: createDefaultEqState(),
+      },
     ]);
     this.tracks = tracks;
     this.setTracks = setTracks;
+
+    const [masterEq, setMasterEq] = createStore<TrackEqState>(createDefaultEqState());
+    this.masterEq = masterEq;
+    this.setMasterEq = setMasterEq;
+
+    const [fxOpenTarget, setFxOpenTarget] = createSignal<number | null>(null);
+    this.fxOpenTarget = fxOpenTarget;
+    this.setFxOpenTarget = setFxOpenTarget;
 
     const [bpm, setBpm] = createSignal(120);
     this.bpm = bpm;
@@ -117,22 +161,47 @@ export class ProjectController {
     }
   }
 
+  private syncEqToEngine(targetId: number, eq: TrackEqState): void {
+    const c = this.audio.commands;
+    c.setEqEnabled(targetId, eq.enabled);
+    c.setEqOutputGainDb(targetId, eq.outputGainDb);
+    for (const band of eq.bands) {
+      if (band.enabled) {
+        c.setEqBand(
+          targetId,
+          band.index,
+          band.enabled,
+          band.bypassed,
+          band.filterType,
+          band.slope,
+          band.freqHz,
+          band.gainDb,
+          band.q,
+        );
+      }
+    }
+  }
+
   private syncAllToEngine(): void {
     const c = this.audio.commands;
     c.setBpm(this.bpm());
     c.setLoop(this.loopEnabled(), this.loopStartSample(), this.loopEndSample());
     c.setMetronome(this.metronome());
     c.setMasterGainDb(this.masterGainDb());
+    this.syncEqToEngine(MASTER_TRACK_ID, this.masterEq);
     for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
       c.setTrackGainDb(t.id, t.gainDb);
       c.setTrackPan(t.id, t.pan);
       c.setTrackMute(t.id, t.muted);
       c.setTrackSolo(t.id, t.solo);
+      this.syncEqToEngine(t.id, t.eq);
       for (const clip of t.clips) {
         c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
       }
     }
+    const open = this.fxOpenTarget();
+    c.setAnalyzerTarget(open ?? ANALYZER_NONE);
   }
 
   async togglePlay(): Promise<void> {
@@ -204,6 +273,7 @@ export class ProjectController {
       muted: false,
       solo: false,
       clips: [],
+      eq: createDefaultEqState(),
     };
     this.setTracks(this.tracks.length, track);
     this.audio.commands.setTrackActive(id, true);
@@ -213,8 +283,147 @@ export class ProjectController {
   }
 
   removeTrack(trackId: number): void {
+    if (this.fxOpenTarget() === trackId) {
+      this.closeFx();
+    }
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
     this.audio.commands.setTrackActive(trackId, false);
+  }
+
+  openFx(targetId: number): void {
+    this.setFxOpenTarget(targetId);
+    this.audio.commands.setAnalyzerTarget(targetId);
+  }
+
+  closeFx(): void {
+    this.setFxOpenTarget(null);
+    this.audio.commands.setAnalyzerTarget(ANALYZER_NONE);
+  }
+
+  toggleFx(targetId: number): void {
+    if (this.fxOpenTarget() === targetId) {
+      this.closeFx();
+    } else {
+      this.openFx(targetId);
+    }
+  }
+
+  getEqState(targetId: number): TrackEqState | undefined {
+    if (targetId === MASTER_TRACK_ID) return this.masterEq;
+    return this.tracks.find((t) => t.id === targetId)?.eq;
+  }
+
+  hasActiveEq(eq: TrackEqState): boolean {
+    return (
+      eq.enabled &&
+      (eq.bands.some((b) => b.enabled && !b.bypassed) || Math.abs(eq.outputGainDb) > 0.05)
+    );
+  }
+
+  setEqEnabled(targetId: number, enabled: boolean): void {
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterEq("enabled", enabled);
+    } else {
+      this.setTracks((t) => t.id === targetId, "eq", "enabled", enabled);
+    }
+    this.audio.commands.setEqEnabled(targetId, enabled);
+  }
+
+  setEqOutputGainDb(targetId: number, db: number): void {
+    const clamped = Math.max(-24, Math.min(24, Math.round(db * 10) / 10));
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterEq("outputGainDb", clamped);
+    } else {
+      this.setTracks((t) => t.id === targetId, "eq", "outputGainDb", clamped);
+    }
+    this.audio.commands.setEqOutputGainDb(targetId, clamped);
+  }
+
+  setEqBand(targetId: number, bandIdx: number, patch: Partial<Omit<EqBandState, "index">>): void {
+    if (bandIdx < 0 || bandIdx >= MAX_EQ_BANDS) return;
+    const eq = this.getEqState(targetId);
+    const cur = eq?.bands[bandIdx];
+    if (!cur) return;
+
+    const next: EqBandState = {
+      index: bandIdx,
+      enabled: patch.enabled ?? cur.enabled,
+      bypassed: patch.bypassed ?? cur.bypassed,
+      filterType: patch.filterType ?? cur.filterType,
+      slope: patch.slope ?? cur.slope,
+      freqHz: Math.max(20, Math.min(20_000, patch.freqHz ?? cur.freqHz)),
+      gainDb: Math.max(-30, Math.min(30, patch.gainDb ?? cur.gainDb)),
+      q: Math.max(0.1, Math.min(18.0, patch.q ?? cur.q)),
+    };
+
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterEq("bands", bandIdx, next);
+    } else {
+      this.setTracks((t) => t.id === targetId, "eq", "bands", bandIdx, next);
+    }
+
+    this.audio.commands.setEqBand(
+      targetId,
+      bandIdx,
+      next.enabled,
+      next.bypassed,
+      next.filterType,
+      next.slope,
+      next.freqHz,
+      next.gainDb,
+      next.q,
+    );
+  }
+
+  createEqBand(
+    targetId: number,
+    freqHz: number,
+    gainDb: number,
+    filterType = EqFilterType.Bell,
+    q = Math.SQRT1_2,
+    slope = EqSlope.Db12,
+  ): number | null {
+    const eq = this.getEqState(targetId);
+    if (!eq) return null;
+    const slot = eq.bands.find((b) => !b.enabled);
+    if (!slot) return null;
+    this.setEqBand(targetId, slot.index, {
+      enabled: true,
+      bypassed: false,
+      filterType,
+      slope,
+      freqHz,
+      gainDb,
+      q,
+    });
+    return slot.index;
+  }
+
+  deleteEqBand(targetId: number, bandIdx: number): void {
+    this.setEqBand(targetId, bandIdx, { enabled: false, bypassed: false });
+  }
+
+  applyEqPreset(targetId: number, presetName: string): number | null {
+    const preset = EQ_PRESETS.find((p) => p.name === presetName);
+    if (!preset) return null;
+    for (let i = 0; i < MAX_EQ_BANDS; i++) {
+      const pBand = preset.bands[i];
+      if (pBand) {
+        this.setEqBand(targetId, i, {
+          enabled: true,
+          bypassed: false,
+          filterType: pBand.filterType,
+          slope: pBand.slope,
+          freqHz: pBand.freqHz,
+          gainDb: pBand.gainDb,
+          q: pBand.q,
+        });
+      } else {
+        this.setEqBand(targetId, i, { enabled: false, bypassed: false });
+      }
+    }
+    this.setEqEnabled(targetId, true);
+    return preset.bands.length > 0 ? 0 : null;
   }
 
   renameTrack(trackId: number, name: string): void {

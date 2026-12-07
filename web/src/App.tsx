@@ -1,7 +1,8 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { readTelemetryPlayhead, readTelemetryPlaying, TELEMETRY_HEADER } from "./audio/sab";
+import { MASTER_TRACK_ID, readTelemetryPlayhead, readTelemetryPlaying, TELEMETRY_HEADER } from "./audio/sab";
 import { TimelineRenderer, TRACK_HEIGHT_PX } from "./render/TimelineRenderer";
 import { ProjectController, type ClipState } from "./state/project";
+import { FxPanel } from "./ui/FxPanel";
 import "./ui/styles.css";
 
 function formatDb(db: number): string {
@@ -44,6 +45,7 @@ export default function App() {
 
   let dragClip: { trackId: number; clip: ClipState; startMouseX: number; origStartSample: number } | null = null;
   let scrubbingRuler = false;
+  let eqRenderTick: (() => void) | null = null;
 
   const hasAnyClips = createMemo(() => project.tracks.some((t) => t.clips.length > 0));
 
@@ -130,6 +132,8 @@ export default function App() {
         (assetId) => project.assets.get(assetId)?.peaks,
       );
 
+      eqRenderTick?.();
+
       rafId = requestAnimationFrame(frame);
     };
     rafId = requestAnimationFrame(frame);
@@ -146,6 +150,8 @@ export default function App() {
         project.toggleLoop();
       } else if (e.key === "c" || e.key === "C") {
         project.toggleMetronome();
+      } else if (e.key === "Escape" && project.fxOpenTarget() !== null) {
+        project.closeFx();
       }
     };
 
@@ -330,6 +336,15 @@ export default function App() {
         <div class="spacer" />
 
         <div class="master-strip">
+          <button
+            class={`mini-btn fx-btn ${project.hasActiveEq(project.masterEq) ? "fx-has-active" : ""} ${
+              project.fxOpenTarget() === MASTER_TRACK_ID ? "fx-open" : ""
+            }`}
+            title="Master Bus FX (Pro-EQ)"
+            onClick={() => project.toggleFx(MASTER_TRACK_ID)}
+          >
+            FX
+          </button>
           <span class="master-label">MASTER</span>
           <input
             class="slider-md"
@@ -369,6 +384,15 @@ export default function App() {
                     value={track.name}
                     onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
                   />
+                  <button
+                    class={`mini-btn fx-btn ${project.hasActiveEq(track.eq) ? "fx-has-active" : ""} ${
+                      project.fxOpenTarget() === track.id ? "fx-open" : ""
+                    }`}
+                    title="Track FX (Pro-EQ)"
+                    onClick={() => project.toggleFx(track.id)}
+                  >
+                    FX
+                  </button>
                   <button
                     class={`mini-btn ${track.muted ? "mute-on" : ""}`}
                     title="Mute"
@@ -485,6 +509,16 @@ export default function App() {
           </div>
         </section>
       </div>
+
+      <Show when={project.fxOpenTarget() !== null}>
+        <FxPanel
+          project={project}
+          targetId={project.fxOpenTarget()!}
+          onRegisterRenderTick={(tick) => {
+            eqRenderTick = tick;
+          }}
+        />
+      </Show>
 
       <footer class="status-bar">
         <span class="badge ok">{rendererBackend()}</span>
