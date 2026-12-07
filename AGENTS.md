@@ -49,7 +49,7 @@ Each unit (`crates/*`, `web/`) gets its own `AGENTS.md` (under 100 lines: purpos
 - **Compiler over tests**: Encode invariants in types (`Samples(u64)`, `Db(f32)`, `LinearGain(f32)`, exhaustive `match`, strict TS, `clippy`) so invalid states don't compile.
 - **Minimal, fast tests only**: Default to **no unit tests** for obvious glue, UI wiring, or straightforward code. Write a test *only* when the logic is tricky and you aren't 100% sure (e.g., DSP filter stability, SIMD vs scalar equivalence, ring-buffer wraparound, sample-accurate loop/crossfade math, zero-alloc audio proof, or a subtle bug reproducer). The entire automated test suite must stay fast (a few seconds total). Delete obsolete or redundant tests.
 - **No dead code**: Never leave unused code, `#[allow(dead_code)]`, commented-out fallbacks, or speculative abstractions. Keep the codebase small and flat.
-- **Verification**: Run `scripts/check.sh` and verify audible/visible changes in a real browser. If something could not be verified, state it plainly.
+- **Verification**: Run `scripts/check.sh` and check CI after pushing. Do **not** launch or use a browser or browser subagent for manual verification — the maintainer is the end tester; only use a browser if explicitly asked.
 - **Dependencies**: Pin exact versions, prefer minimal dependencies, and ensure licenses are compatible with [LICENSE](LICENSE).
 - **Language**: Code, comments, docs, and commit messages in English.
 - **Decisions**: Record non-obvious technical/product decisions in `docs/decisions/NNNN-short-title.md` (date, context, decision, alternatives, consequences).
