@@ -43,12 +43,14 @@ body,
 .transport-bar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   height: 50px;
   padding: 0 14px;
   background: var(--bg-1);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  overflow-x: auto;
+  white-space: nowrap;
 }
 
 .brand {
@@ -81,6 +83,8 @@ body,
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.1s, border-color 0.1s;
 }
 
@@ -412,9 +416,11 @@ input[type="range"] {
   padding: 0 12px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   font-size: 11px;
   color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .badge {
@@ -425,6 +431,7 @@ input[type="range"] {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
   color: var(--text-0);
+  flex-shrink: 0;
 }
 
 .badge.ok {
