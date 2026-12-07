@@ -1,9 +1,11 @@
+pub mod comp;
 pub mod engine;
 pub mod eq;
 pub mod fft;
 pub mod simd;
 pub mod types;
 
+pub use comp::{AnalogMode, CompMode, OptoCompressor, comp_gain_knob_to_db};
 pub use engine::{
     ANALYZER_TARGET_NONE, AudioAsset, Clip, Engine, MASTER_TARGET_ID, MAX_ASSETS, MAX_BLOCK_SIZE,
     MAX_TRACKS, Track,
@@ -115,6 +117,27 @@ mod tests {
             1.2,
         );
         engine.set_analyzer_target(AnalyzerTarget::Track(0));
+        engine.set_comp_params(
+            0,
+            true,
+            CompMode::Compress,
+            AnalogMode::Warm,
+            55.0,
+            46.0,
+            100.0,
+            1.0,
+        );
+        engine.set_fx_order(0, true);
+        engine.set_comp_params(
+            MASTER_TARGET_ID,
+            true,
+            CompMode::Compress,
+            AnalogMode::Warm,
+            55.0,
+            46.0,
+            100.0,
+            1.0,
+        );
 
         engine.set_loop(true, Samples(100), Samples(300));
         engine.set_metronome(true);
@@ -292,6 +315,152 @@ mod tests {
             analyzer.post_db[bin_100],
             analyzer.post_db[bin_10k]
         );
+    }
+
+    #[test]
+    fn opto_compressor_attenuates_smoothly_with_two_stage_release_and_hf_sidechain() {
+        let sr = 48_000.0_f32;
+
+        // 1. Flat default (PR=0, Gain=40, Analog=Off) is exact unity bypass.
+        let mut flat = OptoCompressor::new(sr);
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut ref_l = [0.0_f32; MAX_BLOCK_SIZE];
+        for i in 0..MAX_BLOCK_SIZE {
+            let s = (TAU * 440.0 * (i as f32) / sr).sin() * 0.4;
+            l[i] = s;
+            r[i] = s;
+            ref_l[i] = s;
+        }
+        flat.process_block(&mut l, &mut r, sr);
+        let max_diff = l
+            .iter()
+            .zip(ref_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "expected unity bypass, max_diff={max_diff}"
+        );
+
+        // 2. Limit mode produces deeper GR than Compress on -6 dBFS 1 kHz sine at PR=60.
+        let run_sine = |mode: CompMode, freq: f32, hi_freq: f32| -> OptoCompressor {
+            let mut c = OptoCompressor::new(sr);
+            c.set_params(true, mode, AnalogMode::Off, 60.0, 40.0, hi_freq, 1.0);
+            let blocks = (sr * 0.4) as usize / MAX_BLOCK_SIZE;
+            let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+            let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+            for b in 0..blocks {
+                for i in 0..MAX_BLOCK_SIZE {
+                    let s = (TAU * freq * ((b * MAX_BLOCK_SIZE + i) as f32) / sr).sin() * 0.5;
+                    bl[i] = s;
+                    br[i] = s;
+                }
+                c.process_block(&mut bl, &mut br, sr);
+            }
+            c
+        };
+        let comp_res = run_sine(CompMode::Compress, 1000.0, 100.0);
+        let limit_res = run_sine(CompMode::Limit, 1000.0, 100.0);
+        assert!(
+            limit_res.gr_db > comp_res.gr_db + 1.0 && comp_res.gr_db > 3.0,
+            "expected Limit GR ({:.2}) > Compress GR ({:.2})",
+            limit_res.gr_db,
+            comp_res.gr_db
+        );
+
+        // 3. Two-stage release: 300ms burst -> drops at 80ms, retains memory at 150ms, decays to ~0.
+        let mut rel = OptoCompressor::new(sr);
+        rel.set_params(
+            true,
+            CompMode::Compress,
+            AnalogMode::Off,
+            65.0,
+            40.0,
+            100.0,
+            1.0,
+        );
+        let burst_blocks = (sr * 0.30) as usize / MAX_BLOCK_SIZE;
+        let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+        for b in 0..burst_blocks {
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = (TAU * 1000.0 * ((b * MAX_BLOCK_SIZE + i) as f32) / sr).sin() * 0.6;
+                bl[i] = s;
+                br[i] = s;
+            }
+            rel.process_block(&mut bl, &mut br, sr);
+        }
+        let peak_gr = rel.gr_db;
+        let blocks_80ms = (sr * 0.08) as usize / MAX_BLOCK_SIZE;
+        let blocks_70ms = (sr * 0.07) as usize / MAX_BLOCK_SIZE;
+        for _ in 0..blocks_80ms {
+            bl.fill(0.0);
+            br.fill(0.0);
+            rel.process_block(&mut bl, &mut br, sr);
+        }
+        let gr_80ms = rel.gr_db;
+        for _ in 0..blocks_70ms {
+            bl.fill(0.0);
+            br.fill(0.0);
+            rel.process_block(&mut bl, &mut br, sr);
+        }
+        let gr_150ms = rel.gr_db;
+        assert!(
+            gr_80ms < peak_gr * 0.75 && gr_150ms > 0.3,
+            "two-stage release failed: peak={peak_gr:.2}, 80ms={gr_80ms:.2}, 150ms={gr_150ms:.2}"
+        );
+        for _ in 0..3000 {
+            bl.fill(0.0);
+            br.fill(0.0);
+            rel.process_block(&mut bl, &mut br, sr);
+            assert!(bl[0].is_finite() && br[0].is_finite());
+        }
+        assert!(
+            rel.gr_db < 0.05,
+            "expected release tail to settle, got {:.3}",
+            rel.gr_db
+        );
+
+        // 4. HI FREQ R37 sidechain emphasis: at hi_freq=0, 5kHz compresses noticeably more than 100Hz.
+        let c_100 = run_sine(CompMode::Compress, 100.0, 0.0);
+        let c_5k = run_sine(CompMode::Compress, 5000.0, 0.0);
+        assert!(
+            c_5k.gr_db > c_100.gr_db + 3.0,
+            "expected HF sidechain emphasis: 5kHz={:.2} dB vs 100Hz={:.2} dB",
+            c_5k.gr_db,
+            c_100.gr_db
+        );
+
+        // 5. Analog Hot saturation stays finite, bounded, and low DC offset.
+        let mut hot = OptoCompressor::new(sr);
+        hot.set_params(
+            true,
+            CompMode::Compress,
+            AnalogMode::Hot,
+            50.0,
+            60.0,
+            100.0,
+            1.0,
+        );
+        let mut dc_sum = 0.0_f64;
+        let blocks = (sr * 0.5) as usize / MAX_BLOCK_SIZE;
+        for b in 0..blocks {
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = (TAU * 220.0 * ((b * MAX_BLOCK_SIZE + i) as f32) / sr).sin() * 0.5;
+                bl[i] = s;
+                br[i] = s;
+            }
+            hot.process_block(&mut bl, &mut br, sr);
+            for &s in &bl {
+                assert!(s.is_finite() && s.abs() < 4.0);
+                if b >= blocks / 2 {
+                    dc_sum += s as f64;
+                }
+            }
+        }
+        let avg_dc = (dc_sum / ((blocks - blocks / 2) * MAX_BLOCK_SIZE) as f64).abs();
+        assert!(avg_dc < 0.01, "expected DC blocker < 0.01, got {avg_dc:.5}");
     }
 
     #[test]

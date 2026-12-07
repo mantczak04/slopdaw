@@ -1,13 +1,17 @@
 use core::cell::UnsafeCell;
 use slopdaw_dsp::{
-    ANALYZER_TARGET_NONE, AnalyzerTarget, Clip, Db, Engine, EqFilterType, EqSlope, Hz,
-    MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, SPECTRUM_BINS, Samples,
+    ANALYZER_TARGET_NONE, AnalogMode, AnalyzerTarget, Clip, CompMode, Db, Engine, EqFilterType,
+    EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, SPECTRUM_BINS, Samples,
 };
 
 pub const TELEMETRY_HEADER: usize = 7;
 pub const TELEMETRY_SPECTRUM_PRE_OFFSET: usize = TELEMETRY_HEADER + MAX_TRACKS * 4;
 pub const TELEMETRY_SPECTRUM_POST_OFFSET: usize = TELEMETRY_SPECTRUM_PRE_OFFSET + SPECTRUM_BINS;
-pub const TELEMETRY_LEN: usize = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
+pub const COMP_TELEMETRY_STRIDE: usize = 3;
+pub const COMP_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
+pub const TELEMETRY_COMP_OFFSET: usize = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
+pub const TELEMETRY_LEN: usize =
+    TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -307,6 +311,39 @@ pub extern "C" fn engine_set_analyzer_target(target_id: u32) {
     }
 }
 
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_set_comp_params(
+    target_id: u32,
+    enabled: u32,
+    limit_mode: u32,
+    analog_mode: u32,
+    peak_reduction: f32,
+    gain: f32,
+    hi_freq: f32,
+    mix: f32,
+) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_comp_params(
+            target_id as usize,
+            enabled != 0,
+            CompMode::from_u32(limit_mode),
+            AnalogMode::from_u32(analog_mode),
+            peak_reduction,
+            gain,
+            hi_freq,
+            mix,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_fx_order(target_id: u32, comp_before_eq: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_fx_order(target_id as usize, comp_before_eq != 0);
+    }
+}
+
 /// Real-time audio render entrypoint (zero allocations).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_process(num_samples: usize) {
@@ -340,6 +377,17 @@ pub extern "C" fn engine_process(num_samples: usize) {
 
     s.telemetry[TELEMETRY_SPECTRUM_PRE_OFFSET..TELEMETRY_SPECTRUM_POST_OFFSET]
         .copy_from_slice(&engine.analyzer.pre_db);
-    s.telemetry[TELEMETRY_SPECTRUM_POST_OFFSET..TELEMETRY_LEN]
+    s.telemetry[TELEMETRY_SPECTRUM_POST_OFFSET..TELEMETRY_COMP_OFFSET]
         .copy_from_slice(&engine.analyzer.post_db);
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_COMP_OFFSET + i * COMP_TELEMETRY_STRIDE;
+        s.telemetry[base] = track.comp.gr_db;
+        s.telemetry[base + 1] = track.comp.in_vu_db;
+        s.telemetry[base + 2] = track.comp.out_vu_db;
+    }
+    let m_base = TELEMETRY_COMP_OFFSET + MASTER_TARGET_ID * COMP_TELEMETRY_STRIDE;
+    s.telemetry[m_base] = engine.master_comp.gr_db;
+    s.telemetry[m_base + 1] = engine.master_comp.in_vu_db;
+    s.telemetry[m_base + 2] = engine.master_comp.out_vu_db;
 }

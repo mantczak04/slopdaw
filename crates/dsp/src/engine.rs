@@ -1,5 +1,6 @@
 use core::f32::consts::TAU;
 
+use crate::comp::{AnalogMode, CompMode, OptoCompressor};
 use crate::eq::{EqFilterType, EqSlope, ParametricEq};
 use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
 use crate::simd::{apply_gain_ramp, flush_denormal, mix_add_gain, peak_and_sum_sq};
@@ -50,6 +51,8 @@ pub struct Track {
     gain_r_smooth: f32,
     pub clips: Vec<Clip>,
     pub eq: ParametricEq,
+    pub comp: OptoCompressor,
+    pub comp_before_eq: bool,
     pub peak_l: f32,
     pub peak_r: f32,
     pub rms_l: f32,
@@ -57,7 +60,7 @@ pub struct Track {
 }
 
 impl Track {
-    fn new() -> Self {
+    fn new(sample_rate: f32) -> Self {
         Self {
             active: false,
             gain_target: LinearGain::UNITY,
@@ -68,6 +71,8 @@ impl Track {
             gain_r_smooth: 1.0,
             clips: Vec::with_capacity(MAX_CLIPS_PER_TRACK),
             eq: ParametricEq::new(),
+            comp: OptoCompressor::new(sample_rate),
+            comp_before_eq: false,
             peak_l: 0.0,
             peak_r: 0.0,
             rms_l: 0.0,
@@ -103,6 +108,8 @@ pub struct Engine {
     pub master_rms_r: f32,
     pub tracks: Vec<Track>,
     pub master_eq: ParametricEq,
+    pub master_comp: OptoCompressor,
+    pub master_comp_before_eq: bool,
     pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
     scratch_l: [f32; MAX_BLOCK_SIZE],
@@ -118,7 +125,7 @@ impl Engine {
         };
         let mut tracks = Vec::with_capacity(MAX_TRACKS);
         for _ in 0..MAX_TRACKS {
-            tracks.push(Track::new());
+            tracks.push(Track::new(sr));
         }
         let mut assets = Vec::with_capacity(MAX_ASSETS);
         assets.resize_with(MAX_ASSETS, || None);
@@ -140,6 +147,8 @@ impl Engine {
             master_rms_r: 0.0,
             tracks,
             master_eq: ParametricEq::new(),
+            master_comp: OptoCompressor::new(sr),
+            master_comp_before_eq: false,
             analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
             scratch_l: [0.0; MAX_BLOCK_SIZE],
@@ -205,6 +214,8 @@ impl Engine {
             if !active {
                 track.clips.clear();
                 track.eq = ParametricEq::new();
+                track.comp = OptoCompressor::new(self.sample_rate);
+                track.comp_before_eq = false;
             }
         }
     }
@@ -261,6 +272,47 @@ impl Engine {
 
     pub fn set_analyzer_target(&mut self, target: AnalyzerTarget) {
         self.analyzer.set_target(target);
+    }
+
+    fn comp_mut(&mut self, target_id: usize) -> Option<&mut OptoCompressor> {
+        if target_id == MASTER_TARGET_ID {
+            Some(&mut self.master_comp)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| &mut t.comp)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_comp_params(
+        &mut self,
+        target_id: usize,
+        enabled: bool,
+        mode: CompMode,
+        analog: AnalogMode,
+        peak_reduction: f32,
+        gain_knob: f32,
+        hi_freq: f32,
+        mix: f32,
+    ) {
+        if let Some(comp) = self.comp_mut(target_id) {
+            comp.set_params(
+                enabled,
+                mode,
+                analog,
+                peak_reduction,
+                gain_knob,
+                hi_freq,
+                mix,
+            );
+        }
+    }
+
+    pub fn set_fx_order(&mut self, target_id: usize, comp_before_eq: bool) {
+        if target_id == MASTER_TARGET_ID {
+            self.master_comp_before_eq = comp_before_eq;
+        } else if let Some(track) = self.tracks.get_mut(target_id) {
+            track.comp_before_eq = comp_before_eq;
+        }
     }
 
     pub fn set_track_gain_db(&mut self, track_id: usize, db: Db) {
@@ -321,7 +373,9 @@ impl Engine {
         if !self.playing {
             for track in &mut self.tracks {
                 track.decay_meters();
+                track.comp.decay_meters();
             }
+            self.master_comp.decay_meters();
             self.analyzer.decay_silent();
             self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
             self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
@@ -360,8 +414,16 @@ impl Engine {
             rendered += chunk;
         }
 
-        // Master EQ + spectrum analysis + gain ramp + metering.
+        // Master FX chain (Pro-EQ + CLA-2A in chosen order) + spectrum analysis + gain ramp + metering.
         let inspect_master = self.analyzer.target() == AnalyzerTarget::Master;
+        if self.master_comp_before_eq {
+            if self.master_comp.is_processing() {
+                self.master_comp
+                    .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+            } else {
+                self.master_comp.decay_meters();
+            }
+        }
         if inspect_master {
             self.analyzer.push_pre(&out_l[..n], &out_r[..n]);
         }
@@ -371,6 +433,14 @@ impl Engine {
         }
         if inspect_master {
             self.analyzer.push_post(&out_l[..n], &out_r[..n]);
+        }
+        if !self.master_comp_before_eq {
+            if self.master_comp.is_processing() {
+                self.master_comp
+                    .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+            } else {
+                self.master_comp.decay_meters();
+            }
         }
         self.analyzer.tick();
 
@@ -401,6 +471,7 @@ impl Engine {
         for (track_idx, track) in self.tracks.iter_mut().enumerate() {
             if !track.active {
                 track.decay_meters();
+                track.comp.decay_meters();
                 continue;
             }
             let audible = if any_solo { track.solo } else { !track.muted };
@@ -462,6 +533,21 @@ impl Engine {
 
             let is_inspected = analyzer_target == AnalyzerTarget::Track(track_idx);
             let run_eq = track.eq.is_processing() && (has_signal || track.eq.has_tail());
+            let run_comp = track.comp.is_processing() && (has_signal || track.comp.has_tail());
+
+            if track.comp_before_eq {
+                if run_comp {
+                    track.comp.process_block(
+                        &mut self.scratch_l[..n],
+                        &mut self.scratch_r[..n],
+                        self.sample_rate,
+                    );
+                    has_signal = true;
+                } else {
+                    track.comp.decay_meters();
+                }
+            }
+
             if is_inspected {
                 self.analyzer
                     .push_pre(&self.scratch_l[..n], &self.scratch_r[..n]);
@@ -477,6 +563,19 @@ impl Engine {
             if is_inspected {
                 self.analyzer
                     .push_post(&self.scratch_l[..n], &self.scratch_r[..n]);
+            }
+
+            if !track.comp_before_eq {
+                if run_comp {
+                    track.comp.process_block(
+                        &mut self.scratch_l[..n],
+                        &mut self.scratch_r[..n],
+                        self.sample_rate,
+                    );
+                    has_signal = true;
+                } else {
+                    track.comp.decay_meters();
+                }
             }
 
             let next_l = track.gain_l_smooth + (target_l - track.gain_l_smooth) * 0.35;
