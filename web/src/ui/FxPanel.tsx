@@ -3,8 +3,10 @@ import { AIR_PRESETS } from "../audio/airPresets";
 import { COMP_PRESETS } from "../audio/compPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
 import { MASTER_TRACK_ID } from "../audio/sab";
+import { TUNE_PRESETS } from "../audio/tunePresets";
 import type { AnalyzerMode } from "../render/EqRenderer";
 import { FX_PLUGIN_CATALOG, type FxPluginId, type ProjectController } from "../state/project";
+import { AutoTuneView } from "./AutoTuneView";
 import { Cla2aView } from "./Cla2aView";
 import { FreshAirView } from "./FreshAirView";
 import { ProEqView } from "./ProEqView";
@@ -108,6 +110,7 @@ export function FxPanel(props: FxPanelProps) {
         eq: props.project.masterEq,
         comp: props.project.masterComp,
         air: props.project.masterAir,
+        tune: props.project.masterTune,
         fxChain: props.project.masterFxChain(),
       };
     }
@@ -118,6 +121,7 @@ export function FxPanel(props: FxPanelProps) {
       eq: track?.eq ?? props.project.masterEq,
       comp: track?.comp ?? props.project.masterComp,
       air: track?.air ?? props.project.masterAir,
+      tune: track?.tune ?? props.project.masterTune,
       fxChain: track?.fxChain ?? [],
     };
   };
@@ -183,7 +187,8 @@ export function FxPanel(props: FxPanelProps) {
     const meta = targetMeta();
     if (pluginId === "eq") return meta.eq.enabled;
     if (pluginId === "comp") return meta.comp.enabled;
-    return meta.air.enabled;
+    if (pluginId === "air") return meta.air.enabled;
+    return meta.tune.enabled;
   };
 
   const togglePluginEnabled = (pluginId: FxPluginId) => {
@@ -192,8 +197,10 @@ export function FxPanel(props: FxPanelProps) {
       props.project.setEqEnabled(props.targetId, next);
     } else if (pluginId === "comp") {
       props.project.setCompParams(props.targetId, { enabled: next });
-    } else {
+    } else if (pluginId === "air") {
       props.project.setAirParams(props.targetId, { enabled: next });
+    } else {
+      props.project.setTuneParams(props.targetId, { enabled: next });
     }
   };
 
@@ -354,7 +361,7 @@ export function FxPanel(props: FxPanelProps) {
             fallback={
               <div class="fx-empty-pane">
                 <strong>No FX plugins loaded on {targetMeta().name}</strong>
-                <span>Click "+ Add Plugin" on the left to insert Pro-EQ, CLA-2A, or Fresh Air.</span>
+                <span>Click "+ Add Plugin" on the left to insert Auto-Tune, Pro-EQ, CLA-2A, or Fresh Air.</span>
               </div>
             }
           >
@@ -499,6 +506,33 @@ export function FxPanel(props: FxPanelProps) {
                           Slot {slotNum()} of {targetMeta().fxChain.length}
                         </span>
                       </Match>
+
+                      <Match when={pluginId() === "tune"}>
+                        <select
+                          class="fx-select"
+                          aria-label="Auto-Tune Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyTunePreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={TUNE_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
+
+                        <div class="spacer" />
+
+                        <span class="fx-slot-badge">
+                          Slot {slotNum()} of {targetMeta().fxChain.length}
+                        </span>
+                      </Match>
                     </Switch>
                   </header>
 
@@ -526,6 +560,14 @@ export function FxPanel(props: FxPanelProps) {
                         project={props.project}
                         targetId={props.targetId}
                         air={targetMeta().air}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    </Match>
+                    <Match when={pluginId() === "tune"}>
+                      <AutoTuneView
+                        project={props.project}
+                        targetId={props.targetId}
+                        tune={targetMeta().tune}
                         onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
                       />
                     </Match>

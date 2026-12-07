@@ -12,7 +12,10 @@ export const TELEMETRY_COMP_OFFSET = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_B
 export const AIR_TELEMETRY_STRIDE = 2;
 export const AIR_TELEMETRY_TARGETS = MAX_TRACKS + 1;
 export const TELEMETRY_AIR_OFFSET = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
-export const WASM_TELEMETRY_LEN = TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
+export const TUNE_TELEMETRY_STRIDE = 4;
+export const TUNE_TELEMETRY_TARGETS = MAX_TRACKS + 1;
+export const TELEMETRY_TUNE_OFFSET = TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
+export const WASM_TELEMETRY_LEN = TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
 export const TELEMETRY_MIC_OFFSET = WASM_TELEMETRY_LEN;
 export const TELEMETRY_LEN = TELEMETRY_MIC_OFFSET + 3; // [micPeakL, micPeakR, micClipped]
 
@@ -48,6 +51,7 @@ export const enum CmdKind {
   SetMicConfig = 21,
   SetRecording = 22,
   SetAirParams = 23,
+  SetTuneParams = 24,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -103,6 +107,26 @@ export function readTelemetryAirMid(view: Float32Array, targetId: number): numbe
 export function readTelemetryAirHigh(view: Float32Array, targetId: number): number {
   const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
   return view[TELEMETRY_AIR_OFFSET + idx * AIR_TELEMETRY_STRIDE + 1] ?? 0;
+}
+
+export function readTelemetryTuneDetectedMidi(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_TUNE_OFFSET + idx * TUNE_TELEMETRY_STRIDE] ?? 0;
+}
+
+export function readTelemetryTuneTargetMidi(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_TUNE_OFFSET + idx * TUNE_TELEMETRY_STRIDE + 1] ?? 0;
+}
+
+export function readTelemetryTuneCorrectionCents(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_TUNE_OFFSET + idx * TUNE_TELEMETRY_STRIDE + 2] ?? 0;
+}
+
+export function readTelemetryTuneInputCents(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_TUNE_OFFSET + idx * TUNE_TELEMETRY_STRIDE + 3] ?? 0;
 }
 
 export function readTelemetryMicPeakL(view: Float32Array): number {
@@ -352,6 +376,33 @@ export class CommandRingWriter {
       f[b + 3] = midAir;
       f[b + 4] = highAir;
       f[b + 5] = trimDb;
+    });
+  }
+
+  setTuneParams(
+    targetId: number,
+    flags: number,
+    retuneSpeedMs: number,
+    flexTune: number,
+    humanize: number,
+    naturalVibrato: number,
+    transpose: number,
+    detuneHz: number,
+    throat: number,
+    mix: number,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetTuneParams;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = flags >>> 0;
+      f[b + 3] = retuneSpeedMs;
+      f[b + 4] = flexTune;
+      f[b + 5] = humanize;
+      f[b + 6] = naturalVibrato;
+      f[b + 7] = transpose;
+      f[b + 8] = detuneHz;
+      f[b + 9] = throat;
+      f[b + 10] = mix;
     });
   }
 

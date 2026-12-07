@@ -9,6 +9,16 @@ import {
 import { AIR_PRESETS, createDefaultAirState, type TrackAirState } from "../audio/airPresets";
 import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
 import {
+  buildScaleNoteMask,
+  createDefaultTuneState,
+  matchScaleFromMask,
+  packTuneFlags,
+  rotateNoteMask,
+  TUNE_PRESETS,
+  TuneInputType,
+  type TrackTuneState,
+} from "../audio/tunePresets";
+import {
   createDefaultEqState,
   EQ_PRESETS,
   EqFilterType,
@@ -35,7 +45,7 @@ export interface EqBandSelection extends Selectable {
   readonly bandIdx: number;
 }
 
-export type FxPluginId = "eq" | "comp" | "air";
+export type FxPluginId = "tune" | "eq" | "comp" | "air";
 
 export interface FxPluginCatalogItem {
   readonly id: FxPluginId;
@@ -45,6 +55,7 @@ export interface FxPluginCatalogItem {
 }
 
 export const FX_PLUGIN_CATALOG: readonly FxPluginCatalogItem[] = [
+  { id: "tune", name: "Auto-Tune", category: "Pitch", description: "Real-Time Vocal Pitch Correction & Formant" },
   { id: "eq", name: "Pro-EQ", category: "EQ", description: "8-Band Parametric EQ & Live FFT" },
   { id: "comp", name: "CLA-2A", category: "Dynamics", description: "Optical Leveling Amplifier" },
   { id: "air", name: "Fresh Air", category: "Exciter", description: "Dynamic Mid & High-Frequency Air Exciter" },
@@ -54,8 +65,9 @@ const FX_CODE: Record<FxPluginId, number> = {
   eq: 1,
   comp: 2,
   air: 3,
+  tune: 4,
 };
-const FX_DEFAULT_IDS: readonly FxPluginId[] = ["eq", "comp", "air"];
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air"];
 
 function packFxOrder(chain: readonly FxPluginId[]): number {
   const ordered: FxPluginId[] = [];
@@ -65,7 +77,13 @@ function packFxOrder(chain: readonly FxPluginId[]): number {
   for (const id of FX_DEFAULT_IDS) {
     if (!ordered.includes(id)) ordered.push(id);
   }
-  return (FX_CODE[ordered[0]!] ?? 1) | ((FX_CODE[ordered[1]!] ?? 2) << 8) | ((FX_CODE[ordered[2]!] ?? 3) << 16);
+  return (
+    ((FX_CODE[ordered[0]!] ?? 4) |
+      ((FX_CODE[ordered[1]!] ?? 1) << 8) |
+      ((FX_CODE[ordered[2]!] ?? 2) << 16) |
+      ((FX_CODE[ordered[3]!] ?? 3) << 24)) >>>
+    0
+  );
 }
 
 export interface FxSlotSelection extends Selectable {
@@ -99,6 +117,7 @@ export interface TrackState {
   eq: TrackEqState;
   comp: TrackCompState;
   air: TrackAirState;
+  tune: TrackTuneState;
   fxChain: FxPluginId[];
 }
 
@@ -111,6 +130,7 @@ export interface ProjectSnapshot {
   readonly masterEq: TrackEqState;
   readonly masterComp: TrackCompState;
   readonly masterAir: TrackAirState;
+  readonly masterTune: TrackTuneState;
   readonly masterFxChain: FxPluginId[];
   readonly tracks: TrackState[];
 }
@@ -154,6 +174,26 @@ function cloneAir(air: TrackAirState): TrackAirState {
   };
 }
 
+function cloneTune(tune: TrackTuneState): TrackTuneState {
+  return {
+    enabled: tune.enabled,
+    inputType: tune.inputType,
+    classicMode: tune.classicMode,
+    formantEnabled: tune.formantEnabled,
+    key: tune.key,
+    scale: tune.scale,
+    noteMask: tune.noteMask,
+    retuneSpeedMs: tune.retuneSpeedMs,
+    flexTune: tune.flexTune,
+    humanize: tune.humanize,
+    naturalVibrato: tune.naturalVibrato,
+    transpose: tune.transpose,
+    detuneHz: tune.detuneHz,
+    throat: tune.throat,
+    mix: tune.mix,
+  };
+}
+
 function cloneClip(clip: ClipState): ClipState {
   return {
     id: clip.id,
@@ -180,6 +220,7 @@ function cloneTrack(track: TrackState, armedOverride = false): TrackState {
     eq: cloneEq(track.eq),
     comp: cloneComp(track.comp),
     air: cloneAir(track.air),
+    tune: cloneTune(track.tune),
     fxChain: [...track.fxChain],
   };
 }
@@ -219,6 +260,28 @@ function airDspEqual(a: TrackAirState, b: TrackAirState): boolean {
     a.highAir === b.highAir &&
     a.trimDb === b.trimDb
   );
+}
+
+function tuneDspEqual(a: TrackTuneState, b: TrackTuneState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.inputType === b.inputType &&
+    a.classicMode === b.classicMode &&
+    a.formantEnabled === b.formantEnabled &&
+    a.noteMask === b.noteMask &&
+    a.retuneSpeedMs === b.retuneSpeedMs &&
+    a.flexTune === b.flexTune &&
+    a.humanize === b.humanize &&
+    a.naturalVibrato === b.naturalVibrato &&
+    a.transpose === b.transpose &&
+    a.detuneHz === b.detuneHz &&
+    a.throat === b.throat &&
+    a.mix === b.mix
+  );
+}
+
+function tuneEqual(a: TrackTuneState, b: TrackTuneState): boolean {
+  return tuneDspEqual(a, b) && a.key === b.key && a.scale === b.scale;
 }
 
 function clipEqual(a: ClipState, b: ClipState): boolean {
@@ -266,6 +329,9 @@ export class ProjectController {
 
   readonly masterAir: TrackAirState;
   private readonly setMasterAir: SetStoreFunction<TrackAirState>;
+
+  readonly masterTune: TrackTuneState;
+  private readonly setMasterTune: SetStoreFunction<TrackTuneState>;
 
   readonly masterFxChain: () => readonly FxPluginId[];
   private readonly setMasterFxChain: (v: readonly FxPluginId[]) => void;
@@ -339,6 +405,7 @@ export class ProjectController {
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
         air: { ...createDefaultAirState(), enabled: false },
+        tune: { ...createDefaultTuneState(), enabled: false },
         fxChain: [],
       },
       {
@@ -354,6 +421,7 @@ export class ProjectController {
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
         air: { ...createDefaultAirState(), enabled: false },
+        tune: { ...createDefaultTuneState(), enabled: false },
         fxChain: [],
       },
     ]);
@@ -377,6 +445,13 @@ export class ProjectController {
     });
     this.masterAir = masterAir;
     this.setMasterAir = setMasterAir;
+
+    const [masterTune, setMasterTune] = createStore<TrackTuneState>({
+      ...createDefaultTuneState(),
+      enabled: false,
+    });
+    this.masterTune = masterTune;
+    this.setMasterTune = setMasterTune;
 
     const [masterFxChain, setMasterFxChain] = createSignal<readonly FxPluginId[]>([]);
     this.masterFxChain = masterFxChain;
@@ -474,6 +549,7 @@ export class ProjectController {
       masterEq: cloneEq(this.masterEq),
       masterComp: cloneComp(this.masterComp),
       masterAir: cloneAir(this.masterAir),
+      masterTune: cloneTune(this.masterTune),
       masterFxChain: [...this.masterFxChain()],
       tracks: cloneTracks(this.tracks),
     };
@@ -578,6 +654,12 @@ export class ProjectController {
     }
   }
 
+  private diffSyncTune(targetId: number, prevTune: TrackTuneState, nextTune: TrackTuneState): void {
+    if (!tuneDspEqual(prevTune, nextTune)) {
+      this.syncTuneToEngine(targetId, nextTune);
+    }
+  }
+
   private applySnapshot(prev: ProjectSnapshot, next: ProjectSnapshot): void {
     const armedTrackId = this.armedTrack()?.id ?? null;
     const restoredTracks = cloneTracks(next.tracks, armedTrackId);
@@ -593,6 +675,7 @@ export class ProjectController {
     this.setMasterEq(reconcile(cloneEq(next.masterEq)));
     this.setMasterComp(reconcile(cloneComp(next.masterComp)));
     this.setMasterAir(reconcile(cloneAir(next.masterAir)));
+    this.setMasterTune(reconcile(cloneTune(next.masterTune)));
     this.setMasterFxChain([...next.masterFxChain]);
     this.setTracks(reconcile(restoredTracks, { key: "id" }));
 
@@ -638,6 +721,7 @@ export class ProjectController {
     this.diffSyncEq(MASTER_TRACK_ID, prev.masterEq, next.masterEq);
     this.diffSyncComp(MASTER_TRACK_ID, prev.masterComp, next.masterComp);
     this.diffSyncAir(MASTER_TRACK_ID, prev.masterAir, next.masterAir);
+    this.diffSyncTune(MASTER_TRACK_ID, prev.masterTune, next.masterTune);
     const prevMasterOrder = packFxOrder(prev.masterFxChain);
     const nextMasterOrder = packFxOrder(next.masterFxChain);
     if (prevMasterOrder !== nextMasterOrder) {
@@ -662,6 +746,7 @@ export class ProjectController {
         this.syncEqToEngine(nextTrack.id, nextTrack.eq);
         this.syncCompToEngine(nextTrack.id, nextTrack.comp);
         this.syncAirToEngine(nextTrack.id, nextTrack.air);
+        this.syncTuneToEngine(nextTrack.id, nextTrack.tune);
         c.setFxOrder(nextTrack.id, packFxOrder(nextTrack.fxChain));
         for (const clip of nextTrack.clips) {
           c.upsertClip(
@@ -685,6 +770,7 @@ export class ProjectController {
       this.diffSyncEq(nextTrack.id, prevTrack.eq, nextTrack.eq);
       this.diffSyncComp(nextTrack.id, prevTrack.comp, nextTrack.comp);
       this.diffSyncAir(nextTrack.id, prevTrack.air, nextTrack.air);
+      this.diffSyncTune(nextTrack.id, prevTrack.tune, nextTrack.tune);
       const prevOrder = packFxOrder(prevTrack.fxChain);
       const nextOrder = packFxOrder(nextTrack.fxChain);
       if (prevOrder !== nextOrder) {
@@ -759,6 +845,21 @@ export class ProjectController {
     this.audio.commands.setAirParams(targetId, air.enabled, air.midAir, air.highAir, air.trimDb);
   }
 
+  private syncTuneToEngine(targetId: number, tune: TrackTuneState): void {
+    this.audio.commands.setTuneParams(
+      targetId,
+      packTuneFlags(tune),
+      tune.retuneSpeedMs,
+      tune.flexTune,
+      tune.humanize,
+      tune.naturalVibrato,
+      tune.transpose,
+      tune.detuneHz,
+      tune.throat,
+      tune.mix * 0.01,
+    );
+  }
+
   private syncAllToEngine(): void {
     const c = this.audio.commands;
     c.setBpm(this.bpm());
@@ -768,6 +869,7 @@ export class ProjectController {
     this.syncEqToEngine(MASTER_TRACK_ID, this.masterEq);
     this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp);
     this.syncAirToEngine(MASTER_TRACK_ID, this.masterAir);
+    this.syncTuneToEngine(MASTER_TRACK_ID, this.masterTune);
     c.setFxOrder(MASTER_TRACK_ID, packFxOrder(this.masterFxChain()));
     for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
@@ -778,6 +880,7 @@ export class ProjectController {
       this.syncEqToEngine(t.id, t.eq);
       this.syncCompToEngine(t.id, t.comp);
       this.syncAirToEngine(t.id, t.air);
+      this.syncTuneToEngine(t.id, t.tune);
       c.setFxOrder(t.id, packFxOrder(t.fxChain));
       for (const clip of t.clips) {
         c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
@@ -1084,6 +1187,7 @@ export class ProjectController {
       eq: { ...createDefaultEqState(), enabled: false },
       comp: { ...createDefaultCompState(), enabled: false },
       air: { ...createDefaultAirState(), enabled: false },
+      tune: { ...createDefaultTuneState(), enabled: false },
       fxChain: [],
     };
     this.setTracks(this.tracks.length, track);
@@ -1093,6 +1197,7 @@ export class ProjectController {
     this.audio.commands.setEqEnabled(id, false);
     this.syncCompToEngine(id, track.comp);
     this.syncAirToEngine(id, track.air);
+    this.syncTuneToEngine(id, track.tune);
     this.audio.commands.setFxOrder(id, packFxOrder(track.fxChain));
     return id;
   }
@@ -1236,6 +1341,11 @@ export class ProjectController {
     return this.tracks.find((t) => t.id === targetId)?.air;
   }
 
+  getTuneState(targetId: number): TrackTuneState | undefined {
+    if (targetId === MASTER_TRACK_ID) return this.masterTune;
+    return this.tracks.find((t) => t.id === targetId)?.tune;
+  }
+
   getFxChain(targetId: number): readonly FxPluginId[] {
     if (targetId === MASTER_TRACK_ID) return this.masterFxChain();
     return this.tracks.find((t) => t.id === targetId)?.fxChain ?? [];
@@ -1246,8 +1356,11 @@ export class ProjectController {
     eq: TrackEqState,
     comp: TrackCompState,
     air: TrackAirState,
+    tune: TrackTuneState,
   ): boolean {
-    return chain.some((p) => (p === "eq" ? eq.enabled : p === "comp" ? comp.enabled : air.enabled));
+    return chain.some((p) =>
+      p === "eq" ? eq.enabled : p === "comp" ? comp.enabled : p === "air" ? air.enabled : tune.enabled,
+    );
   }
 
   isFxSlotSelected(targetId: number, pluginId: FxPluginId): boolean {
@@ -1332,6 +1445,16 @@ export class ProjectController {
     this.audio.commands.setAirParams(targetId, fresh.enabled, fresh.midAir, fresh.highAir, fresh.trimDb);
   }
 
+  private resetTuneState(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultTuneState(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterTune(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "tune", fresh);
+    }
+    this.syncTuneToEngine(targetId, fresh);
+  }
+
   addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (chain.includes(pluginId)) return false;
@@ -1343,8 +1466,10 @@ export class ProjectController {
         this.resetEqDisabled(targetId, true);
       } else if (pluginId === "comp") {
         this.resetCompState(targetId, true);
-      } else {
+      } else if (pluginId === "air") {
         this.resetAirState(targetId, true);
+      } else {
+        this.resetTuneState(targetId, true);
       }
       this.setFxChain(targetId, nextChain);
       this.setStatusText(label);
@@ -1363,8 +1488,10 @@ export class ProjectController {
         this.resetEqDisabled(targetId, false);
       } else if (pluginId === "comp") {
         this.resetCompState(targetId, false);
-      } else {
+      } else if (pluginId === "air") {
         this.resetAirState(targetId, false);
+      } else {
+        this.resetTuneState(targetId, false);
       }
       this.setFxChain(targetId, nextChain);
       this.selection.clearWhere(
@@ -1464,6 +1591,86 @@ export class ProjectController {
     if (!preset) return;
     this.runHistoryTx(`Fresh Air Preset: ${preset.name}`, () => {
       this.setAirParams(targetId, { enabled: true, ...preset.state });
+    });
+  }
+
+  setTuneParams(targetId: number, patch: Partial<TrackTuneState>): void {
+    const cur = this.getTuneState(targetId);
+    if (!cur) return;
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+    const round1 = (v: number) => Math.round(v * 10) / 10;
+    const inputRaw = patch.inputType ?? cur.inputType;
+    const inputType = (inputRaw >= 0 && inputRaw <= 3 ? inputRaw : TuneInputType.AltoTenor) as TuneInputType;
+    const next: TrackTuneState = {
+      enabled: patch.enabled ?? cur.enabled,
+      inputType,
+      classicMode: patch.classicMode ?? cur.classicMode,
+      formantEnabled: patch.formantEnabled ?? cur.formantEnabled,
+      key: ((Math.round(patch.key ?? cur.key) % 12) + 12) % 12,
+      scale: patch.scale ?? cur.scale,
+      noteMask: (patch.noteMask ?? cur.noteMask) & 0x0fff,
+      retuneSpeedMs: round1(clamp(patch.retuneSpeedMs ?? cur.retuneSpeedMs, 0, 400)),
+      flexTune: round1(clamp(patch.flexTune ?? cur.flexTune, 0, 100)),
+      humanize: round1(clamp(patch.humanize ?? cur.humanize, 0, 100)),
+      naturalVibrato: round1(clamp(patch.naturalVibrato ?? cur.naturalVibrato, -12, 12)),
+      transpose: Math.round(clamp(patch.transpose ?? cur.transpose, -12, 12)),
+      detuneHz: round1(clamp(patch.detuneHz ?? cur.detuneHz, 415, 465)),
+      throat: round1(clamp(patch.throat ?? cur.throat, 50, 200)),
+      mix: round1(clamp(patch.mix ?? cur.mix, 0, 100)),
+    };
+    if (tuneEqual(cur, next)) return;
+
+    const discrete =
+      next.enabled !== cur.enabled ||
+      next.key !== cur.key ||
+      next.scale !== cur.scale ||
+      next.noteMask !== cur.noteMask ||
+      next.inputType !== cur.inputType ||
+      next.classicMode !== cur.classicMode ||
+      next.formantEnabled !== cur.formantEnabled ||
+      next.transpose !== cur.transpose;
+    this.recordUndo("Adjust Auto-Tune", discrete ? undefined : `tune:${targetId}:knob`);
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterTune(next);
+    } else {
+      this.setTracks((t) => t.id === targetId, "tune", next);
+    }
+    if (!tuneDspEqual(cur, next)) {
+      this.syncTuneToEngine(targetId, next);
+    }
+  }
+
+  setTuneKey(targetId: number, newKey: number): void {
+    const cur = this.getTuneState(targetId);
+    if (!cur) return;
+    const key = ((Math.round(newKey) % 12) + 12) % 12;
+    if (key === cur.key) return;
+    const noteMask =
+      cur.scale >= 0 ? buildScaleNoteMask(key, cur.scale) : rotateNoteMask(cur.noteMask, key - cur.key);
+    this.setTuneParams(targetId, { key, noteMask });
+  }
+
+  setTuneScale(targetId: number, scaleIdx: number): void {
+    const cur = this.getTuneState(targetId);
+    if (!cur || scaleIdx < 0) return;
+    const noteMask = buildScaleNoteMask(cur.key, scaleIdx);
+    this.setTuneParams(targetId, { scale: scaleIdx, noteMask });
+  }
+
+  toggleTuneNote(targetId: number, pitchClass: number): void {
+    const cur = this.getTuneState(targetId);
+    if (!cur) return;
+    const pc = ((Math.round(pitchClass) % 12) + 12) % 12;
+    const nextMask = (cur.noteMask ^ (1 << pc)) & 0x0fff;
+    const matchedScale = matchScaleFromMask(cur.key, nextMask);
+    this.setTuneParams(targetId, { noteMask: nextMask, scale: matchedScale });
+  }
+
+  applyTunePreset(targetId: number, presetName: string): void {
+    const preset = TUNE_PRESETS.find((p) => p.name === presetName);
+    if (!preset) return;
+    this.runHistoryTx(`Auto-Tune Preset: ${preset.name}`, () => {
+      this.setTuneParams(targetId, { enabled: true, ...preset.state });
     });
   }
 

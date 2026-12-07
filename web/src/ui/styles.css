@@ -1979,3 +1979,384 @@ input[type="range"] {
 .air-link-btn:disabled {
   cursor: not-allowed;
 }
+
+/* Antares Auto-Tune Pro Style Pitch & Formant Faceplate */
+.tune-faceplate {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 16px 12px;
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(34, 211, 238, 0.08), transparent 62%),
+    linear-gradient(180deg, #161b25 0%, #10141c 58%, #0b0e14 100%);
+  color: #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tune-faceplate.bypassed .tune-main-deck,
+.tune-faceplate.bypassed .tune-keyboard-wrap {
+  opacity: 0.45;
+}
+
+.tune-top-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.tune-brand {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tune-title {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #22d3ee;
+}
+
+.tune-subtitle {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  color: #64748b;
+}
+
+.tune-power-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 14px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #94a3b8;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.tune-power-btn.on {
+  border-color: #06b6d4;
+  background: rgba(8, 145, 178, 0.22);
+  color: #67e8f9;
+}
+
+.tune-power-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #475569;
+}
+
+.tune-power-btn.on .tune-power-led {
+  background: #22d3ee;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.85);
+}
+
+.tune-selectors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tune-select-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #94a3b8;
+}
+
+.tune-select {
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tune-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tune-mode-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tune-pill,
+.tune-detune-pill {
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid #334155;
+  background: #111827;
+  color: #94a3b8;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.tune-pill.classic.on {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.3);
+}
+
+.tune-pill.formant.on {
+  border-color: #06b6d4;
+  background: rgba(6, 182, 212, 0.22);
+  color: #67e8f9;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.3);
+}
+
+.tune-detune-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #cbd5e1;
+  cursor: ns-resize;
+}
+
+.tune-pill:disabled,
+.tune-detune-pill:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tune-main-deck {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tune-knob-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 112px;
+}
+
+.tune-center-col {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.tune-meter-card {
+  width: 100%;
+  max-width: 260px;
+  padding: 6px 10px 7px;
+  border-radius: 8px;
+  border: 1px solid #263144;
+  background: radial-gradient(ellipse at 50% 80%, rgba(14, 165, 233, 0.08), #090d14 75%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.tune-meter-svg {
+  width: 210px;
+  height: 102px;
+  display: block;
+}
+
+.tune-meter-tick {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 7.5px;
+  font-weight: 700;
+  fill: #64748b;
+}
+
+.tune-meter-readouts {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: -8px;
+  gap: 1px;
+}
+
+.tune-note-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: #22d3ee;
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.4);
+}
+
+.tune-cents-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+}
+
+.tune-mini-knobs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+
+.tune-dial-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  cursor: ns-resize;
+  user-select: none;
+}
+
+.tune-dial-block.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tune-dial-svg {
+  display: block;
+}
+
+.tune-dial-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.tune-dial-label {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+}
+
+.tune-dial-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #67e8f9;
+}
+
+.tune-keyboard-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.tune-keyboard {
+  position: relative;
+  display: flex;
+  width: 100%;
+  max-width: 440px;
+  height: 44px;
+  border-radius: 5px;
+  border: 1px solid #293548;
+  background: #0a0e14;
+  padding: 2px;
+  gap: 2px;
+}
+
+.tune-key {
+  position: relative;
+  border-radius: 3px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding-bottom: 3px;
+  user-select: none;
+}
+
+.tune-key:disabled {
+  cursor: not-allowed;
+}
+
+.tune-key.white {
+  flex: 1;
+  height: 100%;
+  background: #1b2432;
+  border: 1px solid #2b374b;
+  color: #64748b;
+}
+
+.tune-key.white.in-scale {
+  background: #cbd5e1;
+  border-color: #22d3ee;
+  color: #0f172a;
+}
+
+.tune-key.black {
+  position: absolute;
+  top: 2px;
+  width: 9.2%;
+  height: 60%;
+  transform: translateX(-50%);
+  z-index: 2;
+  background: #0c1017;
+  border: 1px solid #263142;
+  color: #64748b;
+}
+
+.tune-key.black.in-scale {
+  background: #155e75;
+  border-color: #22d3ee;
+  color: #cffafe;
+}
+
+.tune-key-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.tune-key-dot {
+  position: absolute;
+  top: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  opacity: 0;
+}
+
+.tune-key.live-in .tune-key-dot {
+  opacity: 1;
+  background: #f59e0b;
+  box-shadow: 0 0 6px #f59e0b;
+}
+
+.tune-key.live-target .tune-key-dot {
+  opacity: 1;
+  background: #22d3ee;
+  box-shadow: 0 0 7px #22d3ee;
+}

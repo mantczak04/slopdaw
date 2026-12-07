@@ -83,6 +83,18 @@ interface EngineWasmExports {
     highAir: number,
     trimDb: number,
   ): void;
+  engine_set_tune_params(
+    targetId: number,
+    flags: number,
+    retuneSpeedMs: number,
+    flexTune: number,
+    humanize: number,
+    naturalVibrato: number,
+    transpose: number,
+    detuneHz: number,
+    throat: number,
+    mix: number,
+  ): void;
   engine_set_monitor_track(trackId: number): void;
   engine_process(numSamples: number): void;
 }
@@ -272,6 +284,20 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
           f[b + 3] ?? 0,
           f[b + 4] ?? 0,
           f[b + 5] ?? 0,
+        );
+        break;
+      case CmdKind.SetTuneParams:
+        w.engine_set_tune_params(
+          u[b + 1] ?? 0,
+          u[b + 2] ?? 0,
+          f[b + 3] ?? 20,
+          f[b + 4] ?? 0,
+          f[b + 5] ?? 0,
+          f[b + 6] ?? 0,
+          f[b + 7] ?? 0,
+          f[b + 8] ?? 440,
+          f[b + 9] ?? 100,
+          f[b + 10] ?? 1,
         );
         break;
       case CmdKind.SetMonitorTrack:
