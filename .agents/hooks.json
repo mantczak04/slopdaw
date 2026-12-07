@@ -1,0 +1,11 @@
+{
+  "ensure-committed-and-pushed": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "../scripts/hooks/stop-ensure-pushed.sh antigravity",
+        "timeout": 15
+      }
+    ]
+  }
+}

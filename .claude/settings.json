@@ -22,5 +22,17 @@
       "Read(**/.env.*.local)",
       "Read(**/.env.production)"
     ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/hooks/stop-ensure-pushed.sh claude"
+          }
+        ]
+      }
+    ]
   }
 }
