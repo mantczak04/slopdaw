@@ -338,6 +338,22 @@ input[type="range"] {
   width: 86px;
 }
 
+.add-track-row {
+  padding: 10px 10px 14px;
+  flex-shrink: 0;
+}
+
+.add-track-btn {
+  width: 100%;
+  border-style: dashed;
+  color: var(--text-1);
+}
+
+.add-track-btn:hover {
+  color: var(--text-0);
+  border-color: var(--accent);
+}
+
 /* Timeline */
 .timeline-pane {
   flex: 1;

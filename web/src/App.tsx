@@ -312,9 +312,6 @@ export default function App() {
           <button class="btn" onClick={() => fileInputEl?.click()}>
             Import Audio
           </button>
-          <button class="btn" onClick={() => project.addTrack()}>
-            + Track
-          </button>
           <input
             ref={fileInputEl}
             type="file"
@@ -443,6 +440,11 @@ export default function App() {
               </div>
             )}
           </For>
+          <div class="add-track-row">
+            <button class="btn add-track-btn" onClick={() => project.addTrack()}>
+              + Track
+            </button>
+          </div>
         </aside>
 
         <section
