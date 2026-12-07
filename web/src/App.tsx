@@ -432,7 +432,7 @@ export default function App() {
 
         <div class="master-strip">
           <button
-            class={`mini-btn fx-btn ${project.hasActiveFx(project.masterEq, project.masterComp) ? "fx-has-active" : ""} ${
+            class={`mini-btn fx-btn ${project.hasActiveFx(project.masterFxChain(), project.masterEq, project.masterComp) ? "fx-has-active" : ""} ${
               project.isFxOpen(MASTER_TRACK_ID) ? "fx-open" : ""
             }`}
             title="Master Bus FX (Pro-EQ · CLA-2A)"
@@ -480,7 +480,7 @@ export default function App() {
                     onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
                   />
                   <button
-                    class={`mini-btn fx-btn ${project.hasActiveFx(track.eq, track.comp) ? "fx-has-active" : ""} ${
+                    class={`mini-btn fx-btn ${project.hasActiveFx(track.fxChain, track.eq, track.comp) ? "fx-has-active" : ""} ${
                       project.isFxOpen(track.id) ? "fx-open" : ""
                     }`}
                     title="Track FX (Pro-EQ · CLA-2A)"

@@ -3,11 +3,9 @@ import { COMP_PRESETS } from "../audio/compPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
 import { MASTER_TRACK_ID } from "../audio/sab";
 import type { AnalyzerMode } from "../render/EqRenderer";
-import type { ProjectController } from "../state/project";
+import { FX_PLUGIN_CATALOG, type FxPluginId, type ProjectController } from "../state/project";
 import { Cla2aView } from "./Cla2aView";
 import { ProEqView } from "./ProEqView";
-
-type FxPluginId = "eq" | "comp";
 
 export interface FxPanelProps {
   project: ProjectController;
@@ -26,8 +24,12 @@ const ANALYZER_MODES: readonly { id: AnalyzerMode; label: string }[] = [
   { id: "off", label: "Off" },
 ];
 
-const MIN_WIN_W = 620;
-const MIN_WIN_H = 310;
+const MIN_WIN_W = 720;
+const MIN_WIN_H = 320;
+
+function pluginName(id: FxPluginId): string {
+  return FX_PLUGIN_CATALOG.find((p) => p.id === id)?.name ?? id;
+}
 
 function clampPos(x: number, y: number, w: number, h: number): [number, number] {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -40,8 +42,8 @@ function clampPos(x: number, y: number, w: number, h: number): [number, number] 
 export function FxPanel(props: FxPanelProps) {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 720;
-  const initW = Math.min(860, Math.max(MIN_WIN_W, vw - 48));
-  const initH = Math.min(430, Math.max(MIN_WIN_H, vh - 96));
+  const initW = Math.min(1020, Math.max(MIN_WIN_W, vw - 32));
+  const initH = Math.min(440, Math.max(MIN_WIN_H, vh - 88));
   const cascade = (props.cascadeIndex % 6) * 28;
   const initX = Math.max(12, Math.min(vw - initW - 12, Math.round((vw - initW) * 0.55) + cascade));
   const initY = Math.max(54, Math.min(vh - initH - 32, Math.round((vh - initH) * 0.45) + cascade));
@@ -51,7 +53,8 @@ export function FxPanel(props: FxPanelProps) {
   const [winW, setWinW] = createSignal(initW);
   const [winH, setWinH] = createSignal(initH);
 
-  const [activePlugin, setActivePlugin] = createSignal<FxPluginId>("eq");
+  const [activePlugin, setActivePlugin] = createSignal<FxPluginId | null>(null);
+  const [addMenuOpen, setAddMenuOpen] = createSignal(false);
   const [rangeDb, setRangeDb] = createSignal<number>(12);
   const [analyzerMode, setAnalyzerMode] = createSignal<AnalyzerMode>("both");
 
@@ -67,9 +70,30 @@ export function FxPanel(props: FxPanelProps) {
       setWinX(cx);
       setWinY(cy);
     };
+
+    const onWindowMouseDown = (e: MouseEvent) => {
+      if (
+        addMenuOpen() &&
+        !(e.target instanceof Element && (e.target.closest(".fx-add-popover") || e.target.closest(".fx-add-btn")))
+      ) {
+        setAddMenuOpen(false);
+      }
+    };
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && addMenuOpen()) {
+        e.stopImmediatePropagation();
+        setAddMenuOpen(false);
+      }
+    };
+
     window.addEventListener("resize", onResize);
+    window.addEventListener("mousedown", onWindowMouseDown);
+    window.addEventListener("keydown", onWindowKeyDown, true);
     onCleanup(() => {
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("mousedown", onWindowMouseDown);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
       cleanupWindowAction?.();
     });
   });
@@ -81,7 +105,7 @@ export function FxPanel(props: FxPanelProps) {
         color: "#f5c542",
         eq: props.project.masterEq,
         comp: props.project.masterComp,
-        compBeforeEq: props.project.masterCompBeforeEq(),
+        fxChain: props.project.masterFxChain(),
       };
     }
     const track = props.project.tracks.find((t) => t.id === props.targetId);
@@ -90,12 +114,16 @@ export function FxPanel(props: FxPanelProps) {
       color: track ? track.color : "#38bdf8",
       eq: track?.eq ?? props.project.masterEq,
       comp: track?.comp ?? props.project.masterComp,
-      compBeforeEq: track?.compBeforeEq ?? false,
+      fxChain: track?.fxChain ?? [],
     };
   };
 
-  const orderedPlugins = (): readonly FxPluginId[] =>
-    targetMeta().compBeforeEq ? ["comp", "eq"] : ["eq", "comp"];
+  const displayedPlugin = (): FxPluginId | null => {
+    const chain = targetMeta().fxChain;
+    const cur = activePlugin();
+    if (cur && chain.includes(cur)) return cur;
+    return chain[0] ?? null;
+  };
 
   const handleTitleMouseDown = (e: MouseEvent) => {
     if (e.button !== 0) return;
@@ -147,6 +175,14 @@ export function FxPanel(props: FxPanelProps) {
     cleanupWindowAction = onUp;
   };
 
+  const togglePluginEnabled = (pluginId: FxPluginId) => {
+    if (pluginId === "eq") {
+      props.project.setEqEnabled(props.targetId, !targetMeta().eq.enabled);
+    } else {
+      props.project.setCompParams(props.targetId, { enabled: !targetMeta().comp.enabled });
+    }
+  };
+
   return (
     <section
       class={`fx-window ${props.isFocused ? "focused" : ""}`}
@@ -164,7 +200,9 @@ export function FxPanel(props: FxPanelProps) {
         <div class="fx-target-badge">
           <span class="fx-target-dot" style={{ background: targetMeta().color }} />
           <span class="fx-target-name">FX: {targetMeta().name}</span>
-          <span class="fx-title-plugin">{activePlugin() === "eq" ? "Pro-EQ" : "CLA-2A"}</span>
+          <Show when={displayedPlugin()}>
+            {(p) => <span class="fx-title-plugin">{pluginName(p())}</span>}
+          </Show>
         </div>
 
         <button
@@ -177,172 +215,281 @@ export function FxPanel(props: FxPanelProps) {
         </button>
       </div>
 
-      <header class="fx-header">
-        <div class="fx-chain-tabs">
-          <For each={orderedPlugins()}>
-            {(pluginId, idx) => {
-              const isEq = pluginId === "eq";
-              const isOn = () => (isEq ? targetMeta().eq.enabled : targetMeta().comp.enabled);
-              const label = isEq ? "Pro-EQ" : "CLA-2A";
-              return (
-                <>
-                  {idx() === 1 && (
-                    <button
-                      class="mini-btn fx-order-btn"
-                      title={`Signal order: ${targetMeta().compBeforeEq ? "CLA-2A -> Pro-EQ" : "Pro-EQ -> CLA-2A"} (click to swap)`}
-                      onClick={() => props.project.toggleFxOrder(props.targetId)}
-                    >
-                      ⇄
-                    </button>
-                  )}
-                  <div
-                    class={`fx-plugin-tab ${activePlugin() === pluginId ? "active" : ""}`}
-                    onClick={() => setActivePlugin(pluginId)}
-                    role="button"
-                    tabindex="0"
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
+      <div class="fx-body">
+        <aside class="fx-sidebar">
+          <div class="fx-sidebar-head">
+            <span>FX CHAIN</span>
+            <span class="fx-chain-count">{targetMeta().fxChain.length}</span>
+          </div>
+
+          <div class="fx-chain-list">
+            <Show
+              when={targetMeta().fxChain.length > 0}
+              fallback={<div class="fx-chain-empty">No plugins added</div>}
+            >
+              <For each={targetMeta().fxChain}>
+                {(pluginId, idx) => {
+                  const isEq = pluginId === "eq";
+                  const isOn = () => (isEq ? targetMeta().eq.enabled : targetMeta().comp.enabled);
+                  const label = pluginName(pluginId);
+                  return (
+                    <div
+                      class={`fx-chain-item ${displayedPlugin() === pluginId ? "viewing" : ""} ${
+                        props.project.isFxSlotSelected(props.targetId, pluginId) ? "selected" : ""
+                      } ${isOn() ? "" : "bypassed"}`}
+                      role="button"
+                      tabindex="0"
+                      onClick={() => {
                         setActivePlugin(pluginId);
-                      }
-                    }}
-                  >
-                    <button
-                      class={`fx-led ${isOn() ? "on" : ""}`}
-                      title={isOn() ? `Bypass ${label}` : `Enable ${label}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isEq) {
-                          props.project.setEqEnabled(props.targetId, !targetMeta().eq.enabled);
-                        } else {
-                          props.project.setCompParams(props.targetId, { enabled: !targetMeta().comp.enabled });
+                        props.project.selectFxSlot(props.targetId, pluginId);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setActivePlugin(pluginId);
+                          props.project.selectFxSlot(props.targetId, pluginId);
                         }
                       }}
+                    >
+                      <button
+                        class={`fx-led ${isOn() ? "on" : ""}`}
+                        title={isOn() ? `Bypass ${label}` : `Enable ${label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePluginEnabled(pluginId);
+                        }}
+                      />
+                      <span class="fx-chain-name">{label}</span>
+                      <div class="fx-chain-actions" onClick={(e) => e.stopPropagation()}>
+                        <Show when={targetMeta().fxChain.length > 1}>
+                          <button
+                            class="mini-btn fx-slot-btn"
+                            title="Move Up"
+                            disabled={idx() === 0}
+                            onClick={() => props.project.moveFxPlugin(props.targetId, pluginId, -1)}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            class="mini-btn fx-slot-btn"
+                            title="Move Down"
+                            disabled={idx() === targetMeta().fxChain.length - 1}
+                            onClick={() => props.project.moveFxPlugin(props.targetId, pluginId, 1)}
+                          >
+                            ↓
+                          </button>
+                        </Show>
+                        <button
+                          class="mini-btn fx-slot-btn danger"
+                          title="Remove Plugin (Del)"
+                          onClick={() => props.project.removeFxPlugin(props.targetId, pluginId)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </Show>
+          </div>
+
+          <div class="fx-sidebar-footer">
+            <Show when={addMenuOpen()}>
+              <div class="fx-add-popover">
+                <For each={FX_PLUGIN_CATALOG}>
+                  {(item) => {
+                    const alreadyAdded = () => targetMeta().fxChain.includes(item.id);
+                    return (
+                      <button
+                        class={`fx-add-option ${alreadyAdded() ? "added" : ""}`}
+                        disabled={alreadyAdded()}
+                        onClick={() => {
+                          if (props.project.addFxPlugin(props.targetId, item.id)) {
+                            setActivePlugin(item.id);
+                          }
+                          setAddMenuOpen(false);
+                        }}
+                      >
+                        <div class="fx-add-meta">
+                          <span class="fx-add-name">{item.name}</span>
+                          <span class="fx-add-desc">{item.description}</span>
+                        </div>
+                        <span class="fx-add-tag">{alreadyAdded() ? "Added" : item.category}</span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+
+            <button
+              class="btn primary fx-add-btn"
+              onClick={() => setAddMenuOpen((v) => !v)}
+            >
+              + Add Plugin
+            </button>
+          </div>
+        </aside>
+
+        <div
+          class="fx-plugin-pane"
+          onMouseDown={() => props.project.selection.clear("fx-slot")}
+        >
+          <Show
+            when={displayedPlugin()}
+            fallback={
+              <div class="fx-empty-pane">
+                <strong>No FX plugins loaded on {targetMeta().name}</strong>
+                <span>Click "+ Add Plugin" on the left to insert Pro-EQ or CLA-2A.</span>
+              </div>
+            }
+          >
+            {(pluginAccessor) => {
+              const pluginId = () => pluginAccessor();
+              const isEq = () => pluginId() === "eq";
+              const isOn = () => (isEq() ? targetMeta().eq.enabled : targetMeta().comp.enabled);
+              const slotNum = () => targetMeta().fxChain.indexOf(pluginId()) + 1;
+
+              return (
+                <>
+                  <header class="fx-header">
+                    <div class="fx-plugin-tab active">
+                      <button
+                        class={`fx-led ${isOn() ? "on" : ""}`}
+                        title={isOn() ? `Bypass ${pluginName(pluginId())}` : `Enable ${pluginName(pluginId())}`}
+                        onClick={() => togglePluginEnabled(pluginId())}
+                      />
+                      <span>{pluginName(pluginId())}</span>
+                    </div>
+
+                    <Show
+                      when={isEq()}
+                      fallback={
+                        <>
+                          <select
+                            class="fx-select"
+                            aria-label="CLA-2A Preset"
+                            value=""
+                            onChange={(e) => {
+                              const val = e.currentTarget.value;
+                              if (val) {
+                                props.project.applyCompPreset(props.targetId, val);
+                                e.currentTarget.value = "";
+                                e.currentTarget.blur();
+                              }
+                            }}
+                          >
+                            <option value="" disabled>
+                              Presets...
+                            </option>
+                            <For each={COMP_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                          </select>
+
+                          <div class="spacer" />
+
+                          <span class="fx-slot-badge">
+                            Slot {slotNum()} of {targetMeta().fxChain.length}
+                          </span>
+                        </>
+                      }
+                    >
+                      <select
+                        class="fx-select"
+                        aria-label="EQ Preset"
+                        value=""
+                        onChange={(e) => {
+                          const val = e.currentTarget.value;
+                          if (val) {
+                            props.project.applyEqPreset(props.targetId, val);
+                            e.currentTarget.value = "";
+                            e.currentTarget.blur();
+                          }
+                        }}
+                      >
+                        <option value="" disabled>
+                          Presets...
+                        </option>
+                        <For each={EQ_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                      </select>
+
+                      <div class="fx-seg-group" title="Spectrum Analyzer Mode">
+                        <For each={ANALYZER_MODES}>
+                          {(m) => (
+                            <button
+                              class={`fx-seg-btn ${analyzerMode() === m.id ? "active" : ""}`}
+                              onClick={() => setAnalyzerMode(m.id)}
+                            >
+                              {m.label}
+                            </button>
+                          )}
+                        </For>
+                      </div>
+
+                      <div class="fx-seg-group" title="Display dB Range">
+                        <For each={DB_RANGES}>
+                          {(r) => (
+                            <button
+                              class={`fx-seg-btn ${rangeDb() === r ? "active" : ""}`}
+                              onClick={() => setRangeDb(r)}
+                            >
+                              ±{r}
+                            </button>
+                          )}
+                        </For>
+                      </div>
+
+                      <div class="spacer" />
+
+                      <div class="fx-output-gain" title="EQ Output Trim (double-click to reset)">
+                        <span class="fx-out-label">OUT</span>
+                        <input
+                          class="slider-sm"
+                          type="range"
+                          min="-24"
+                          max="24"
+                          step="0.5"
+                          value={targetMeta().eq.outputGainDb}
+                          onInput={(e) =>
+                            props.project.setEqOutputGainDb(props.targetId, Number.parseFloat(e.currentTarget.value))
+                          }
+                          onDblClick={() => props.project.setEqOutputGainDb(props.targetId, 0)}
+                        />
+                        <span class="control-val">
+                          {targetMeta().eq.outputGainDb >= 0
+                            ? `+${targetMeta().eq.outputGainDb.toFixed(1)}`
+                            : targetMeta().eq.outputGainDb.toFixed(1)}
+                        </span>
+                      </div>
+                    </Show>
+                  </header>
+
+                  <Show
+                    when={isEq()}
+                    fallback={
+                      <Cla2aView
+                        project={props.project}
+                        targetId={props.targetId}
+                        comp={targetMeta().comp}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    }
+                  >
+                    <ProEqView
+                      project={props.project}
+                      targetId={props.targetId}
+                      eq={targetMeta().eq}
+                      rangeDb={rangeDb()}
+                      analyzerMode={props.isFocused ? analyzerMode() : "off"}
+                      onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
                     />
-                    <span>{label}</span>
-                  </div>
+                  </Show>
                 </>
               );
             }}
-          </For>
+          </Show>
         </div>
-
-        <Show
-          when={activePlugin() === "eq"}
-          fallback={
-            <>
-              <select
-                class="fx-select"
-                aria-label="CLA-2A Preset"
-                value=""
-                onChange={(e) => {
-                  const val = e.currentTarget.value;
-                  if (val) {
-                    props.project.applyCompPreset(props.targetId, val);
-                    e.currentTarget.value = "";
-                    e.currentTarget.blur();
-                  }
-                }}
-              >
-                <option value="" disabled>
-                  Presets...
-                </option>
-                <For each={COMP_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-              </select>
-
-              <div class="spacer" />
-
-              <span class="fx-chain-order-badge" title="Active FX Signal Flow">
-                {targetMeta().compBeforeEq ? "CLA-2A → Pro-EQ" : "Pro-EQ → CLA-2A"}
-              </span>
-            </>
-          }
-        >
-          <select
-            class="fx-select"
-            aria-label="EQ Preset"
-            value=""
-            onChange={(e) => {
-              const val = e.currentTarget.value;
-              if (val) {
-                props.project.applyEqPreset(props.targetId, val);
-                e.currentTarget.value = "";
-                e.currentTarget.blur();
-              }
-            }}
-          >
-            <option value="" disabled>
-              Presets...
-            </option>
-            <For each={EQ_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-          </select>
-
-          <div class="fx-seg-group" title="Spectrum Analyzer Mode">
-            <For each={ANALYZER_MODES}>
-              {(m) => (
-                <button
-                  class={`fx-seg-btn ${analyzerMode() === m.id ? "active" : ""}`}
-                  onClick={() => setAnalyzerMode(m.id)}
-                >
-                  {m.label}
-                </button>
-              )}
-            </For>
-          </div>
-
-          <div class="fx-seg-group" title="Display dB Range">
-            <For each={DB_RANGES}>
-              {(r) => (
-                <button class={`fx-seg-btn ${rangeDb() === r ? "active" : ""}`} onClick={() => setRangeDb(r)}>
-                  ±{r}
-                </button>
-              )}
-            </For>
-          </div>
-
-          <div class="spacer" />
-
-          <div class="fx-output-gain" title="EQ Output Trim (double-click to reset)">
-            <span class="fx-out-label">OUT</span>
-            <input
-              class="slider-sm"
-              type="range"
-              min="-24"
-              max="24"
-              step="0.5"
-              value={targetMeta().eq.outputGainDb}
-              onInput={(e) => props.project.setEqOutputGainDb(props.targetId, Number.parseFloat(e.currentTarget.value))}
-              onDblClick={() => props.project.setEqOutputGainDb(props.targetId, 0)}
-            />
-            <span class="control-val">
-              {targetMeta().eq.outputGainDb >= 0
-                ? `+${targetMeta().eq.outputGainDb.toFixed(1)}`
-                : targetMeta().eq.outputGainDb.toFixed(1)}
-            </span>
-          </div>
-        </Show>
-      </header>
-
-      <Show
-        when={activePlugin() === "eq"}
-        fallback={
-          <Cla2aView
-            project={props.project}
-            targetId={props.targetId}
-            comp={targetMeta().comp}
-            onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
-          />
-        }
-      >
-        <ProEqView
-          project={props.project}
-          targetId={props.targetId}
-          eq={targetMeta().eq}
-          rangeDb={rangeDb()}
-          analyzerMode={props.isFocused ? analyzerMode() : "off"}
-          onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
-        />
-      </Show>
+      </div>
 
       <div class="fx-resize-handle" title="Resize FX Window" onMouseDown={handleResizeMouseDown} />
     </section>

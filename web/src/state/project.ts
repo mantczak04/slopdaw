@@ -1,12 +1,7 @@
 import { createSignal } from "solid-js";
 import { createStore, type SetStoreFunction } from "solid-js/store";
 import { AudioEngineClient, type DecodedAsset } from "../audio/AudioEngineClient";
-import {
-  AnalogMode,
-  COMP_PRESETS,
-  createDefaultCompState,
-  type TrackCompState,
-} from "../audio/compPresets";
+import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
 import {
   createDefaultEqState,
   EQ_PRESETS,
@@ -32,7 +27,27 @@ export interface EqBandSelection extends Selectable {
   readonly bandIdx: number;
 }
 
-export type ProjectSelection = ClipSelection | EqBandSelection;
+export type FxPluginId = "eq" | "comp";
+
+export interface FxPluginCatalogItem {
+  readonly id: FxPluginId;
+  readonly name: string;
+  readonly category: string;
+  readonly description: string;
+}
+
+export const FX_PLUGIN_CATALOG: readonly FxPluginCatalogItem[] = [
+  { id: "eq", name: "Pro-EQ", category: "EQ", description: "8-Band Parametric EQ & Live FFT" },
+  { id: "comp", name: "CLA-2A", category: "Dynamics", description: "Optical Leveling Amplifier" },
+];
+
+export interface FxSlotSelection extends Selectable {
+  readonly kind: "fx-slot";
+  readonly targetId: number;
+  readonly pluginId: FxPluginId;
+}
+
+export type ProjectSelection = ClipSelection | EqBandSelection | FxSlotSelection;
 
 export interface ClipState {
   readonly id: number;
@@ -55,7 +70,7 @@ export interface TrackState {
   clips: ClipState[];
   eq: TrackEqState;
   comp: TrackCompState;
-  compBeforeEq: boolean;
+  fxChain: FxPluginId[];
 }
 
 const TRACK_COLORS = [
@@ -84,8 +99,8 @@ export class ProjectController {
   readonly masterComp: TrackCompState;
   private readonly setMasterComp: SetStoreFunction<TrackCompState>;
 
-  readonly masterCompBeforeEq: () => boolean;
-  private readonly setMasterCompBeforeEq: (v: boolean) => void;
+  readonly masterFxChain: () => readonly FxPluginId[];
+  private readonly setMasterFxChain: (v: readonly FxPluginId[]) => void;
 
   readonly openFxTargets: () => readonly number[];
   private readonly setOpenFxTargets: (v: readonly number[]) => void;
@@ -129,9 +144,9 @@ export class ProjectController {
         muted: false,
         solo: false,
         clips: [],
-        eq: createDefaultEqState(),
-        comp: createDefaultCompState(),
-        compBeforeEq: false,
+        eq: { ...createDefaultEqState(), enabled: false },
+        comp: { ...createDefaultCompState(), enabled: false },
+        fxChain: [],
       },
       {
         id: 1,
@@ -142,25 +157,28 @@ export class ProjectController {
         muted: false,
         solo: false,
         clips: [],
-        eq: createDefaultEqState(),
-        comp: createDefaultCompState(),
-        compBeforeEq: false,
+        eq: { ...createDefaultEqState(), enabled: false },
+        comp: { ...createDefaultCompState(), enabled: false },
+        fxChain: [],
       },
     ]);
     this.tracks = tracks;
     this.setTracks = setTracks;
 
-    const [masterEq, setMasterEq] = createStore<TrackEqState>(createDefaultEqState());
+    const [masterEq, setMasterEq] = createStore<TrackEqState>({ ...createDefaultEqState(), enabled: false });
     this.masterEq = masterEq;
     this.setMasterEq = setMasterEq;
 
-    const [masterComp, setMasterComp] = createStore<TrackCompState>(createDefaultCompState());
+    const [masterComp, setMasterComp] = createStore<TrackCompState>({
+      ...createDefaultCompState(),
+      enabled: false,
+    });
     this.masterComp = masterComp;
     this.setMasterComp = setMasterComp;
 
-    const [masterCompBeforeEq, setMasterCompBeforeEq] = createSignal(false);
-    this.masterCompBeforeEq = masterCompBeforeEq;
-    this.setMasterCompBeforeEq = setMasterCompBeforeEq;
+    const [masterFxChain, setMasterFxChain] = createSignal<readonly FxPluginId[]>([]);
+    this.masterFxChain = masterFxChain;
+    this.setMasterFxChain = setMasterFxChain;
 
     const [openFxTargets, setOpenFxTargets] = createSignal<readonly number[]>([]);
     this.openFxTargets = openFxTargets;
@@ -245,6 +263,12 @@ export class ProjectController {
     }
   }
 
+  private computeCompBeforeEq(chain: readonly FxPluginId[]): boolean {
+    const compIdx = chain.indexOf("comp");
+    const eqIdx = chain.indexOf("eq");
+    return compIdx !== -1 && eqIdx !== -1 && compIdx < eqIdx;
+  }
+
   private syncCompToEngine(targetId: number, comp: TrackCompState, compBeforeEq: boolean): void {
     const c = this.audio.commands;
     c.setCompParams(
@@ -267,7 +291,7 @@ export class ProjectController {
     c.setMetronome(this.metronome());
     c.setMasterGainDb(this.masterGainDb());
     this.syncEqToEngine(MASTER_TRACK_ID, this.masterEq);
-    this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp, this.masterCompBeforeEq());
+    this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp, this.computeCompBeforeEq(this.masterFxChain()));
     for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
       c.setTrackGainDb(t.id, t.gainDb);
@@ -275,7 +299,7 @@ export class ProjectController {
       c.setTrackMute(t.id, t.muted);
       c.setTrackSolo(t.id, t.solo);
       this.syncEqToEngine(t.id, t.eq);
-      this.syncCompToEngine(t.id, t.comp, t.compBeforeEq);
+      this.syncCompToEngine(t.id, t.comp, this.computeCompBeforeEq(t.fxChain));
       for (const clip of t.clips) {
         c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
       }
@@ -353,14 +377,16 @@ export class ProjectController {
       muted: false,
       solo: false,
       clips: [],
-      eq: createDefaultEqState(),
-      comp: createDefaultCompState(),
-      compBeforeEq: false,
+      eq: { ...createDefaultEqState(), enabled: false },
+      comp: { ...createDefaultCompState(), enabled: false },
+      fxChain: [],
     };
     this.setTracks(this.tracks.length, track);
     this.audio.commands.setTrackActive(id, true);
     this.audio.commands.setTrackGainDb(id, 0);
     this.audio.commands.setTrackPan(id, 0);
+    this.audio.commands.setEqEnabled(id, false);
+    this.syncCompToEngine(id, track.comp, false);
     return id;
   }
 
@@ -368,7 +394,9 @@ export class ProjectController {
     const track = this.tracks.find((t) => t.id === trackId);
     const assetIds = new Set(track?.clips.map((c) => c.assetId) ?? []);
     this.selection.clearWhere(
-      (s) => (s.kind === "clip" && s.trackId === trackId) || (s.kind === "eq-band" && s.targetId === trackId),
+      (s) =>
+        (s.kind === "clip" && s.trackId === trackId) ||
+        ((s.kind === "eq-band" || s.kind === "fx-slot") && s.targetId === trackId),
     );
     this.closeFx(trackId);
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
@@ -470,7 +498,7 @@ export class ProjectController {
     const target = targetId ?? this.focusedFxTarget();
     if (target === null) return;
     if (!this.openFxTargets().includes(target)) return;
-    this.selection.clearWhere((s) => s.kind === "eq-band" && s.targetId === target);
+    this.selection.clearWhere((s) => (s.kind === "eq-band" || s.kind === "fx-slot") && s.targetId === target);
     this.setOpenFxTargets(this.openFxTargets().filter((id) => id !== target));
     const nextZ = this.fxZOrder().filter((id) => id !== target);
     this.setFxZOrder(nextZ);
@@ -493,32 +521,136 @@ export class ProjectController {
     return this.tracks.find((t) => t.id === targetId)?.eq;
   }
 
-  hasActiveEq(eq: TrackEqState): boolean {
-    return (
-      eq.enabled &&
-      (eq.bands.some((b) => b.enabled && !b.bypassed) || Math.abs(eq.outputGainDb) > 0.05)
-    );
-  }
-
   getCompState(targetId: number): TrackCompState | undefined {
     if (targetId === MASTER_TRACK_ID) return this.masterComp;
     return this.tracks.find((t) => t.id === targetId)?.comp;
   }
 
-  getFxCompBeforeEq(targetId: number): boolean {
-    if (targetId === MASTER_TRACK_ID) return this.masterCompBeforeEq();
-    return this.tracks.find((t) => t.id === targetId)?.compBeforeEq ?? false;
+  getFxChain(targetId: number): readonly FxPluginId[] {
+    if (targetId === MASTER_TRACK_ID) return this.masterFxChain();
+    return this.tracks.find((t) => t.id === targetId)?.fxChain ?? [];
   }
 
-  hasActiveComp(comp: TrackCompState): boolean {
-    return (
-      comp.enabled &&
-      (comp.peakReduction > 0.1 || Math.abs(comp.gain - 40) > 0.1 || comp.analog !== AnalogMode.Off)
+  hasActiveFx(chain: readonly FxPluginId[], eq: TrackEqState, comp: TrackCompState): boolean {
+    return chain.some((p) => (p === "eq" ? eq.enabled : comp.enabled));
+  }
+
+  isFxSlotSelected(targetId: number, pluginId: FxPluginId): boolean {
+    const sel = this.selection.current();
+    return sel?.kind === "fx-slot" && sel.targetId === targetId && sel.pluginId === pluginId;
+  }
+
+  selectFxSlot(targetId: number, pluginId: FxPluginId): void {
+    if (!this.getFxChain(targetId).includes(pluginId)) return;
+    this.focusFx(targetId);
+    const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
+    this.selection.select({
+      kind: "fx-slot",
+      key: `${targetId}:${pluginId}`,
+      label: meta ? meta.name : pluginId,
+      targetId,
+      pluginId,
+      remove: () => this.removeFxPlugin(targetId, pluginId),
+    });
+  }
+
+  private setFxChain(targetId: number, chain: FxPluginId[]): void {
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterFxChain(chain);
+    } else {
+      this.setTracks((t) => t.id === targetId, "fxChain", chain);
+    }
+    this.audio.commands.setFxOrder(targetId, this.computeCompBeforeEq(chain));
+  }
+
+  private resetEqDisabled(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultEqState(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterEq(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "eq", fresh);
+    }
+    const c = this.audio.commands;
+    c.setEqEnabled(targetId, enabled);
+    c.setEqOutputGainDb(targetId, 0);
+    for (const band of fresh.bands) {
+      c.setEqBand(
+        targetId,
+        band.index,
+        false,
+        false,
+        band.filterType,
+        band.slope,
+        band.freqHz,
+        band.gainDb,
+        band.q,
+      );
+    }
+  }
+
+  private resetCompState(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultCompState(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterComp(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "comp", fresh);
+    }
+    this.audio.commands.setCompParams(
+      targetId,
+      fresh.enabled,
+      fresh.mode,
+      fresh.analog,
+      fresh.peakReduction,
+      fresh.gain,
+      fresh.hiFreq,
+      fresh.mix * 0.01,
     );
   }
 
-  hasActiveFx(eq: TrackEqState, comp: TrackCompState): boolean {
-    return this.hasActiveEq(eq) || this.hasActiveComp(comp);
+  addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
+    const chain = this.getFxChain(targetId);
+    if (chain.includes(pluginId)) return false;
+    const nextChain: FxPluginId[] = [...chain, pluginId];
+    if (pluginId === "eq") {
+      this.resetEqDisabled(targetId, true);
+    } else {
+      this.resetCompState(targetId, true);
+    }
+    this.setFxChain(targetId, nextChain);
+    const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
+    this.setStatusText(`Added ${meta ? meta.name : pluginId}`);
+    return true;
+  }
+
+  removeFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
+    const chain = this.getFxChain(targetId);
+    if (!chain.includes(pluginId)) return false;
+    const nextChain = chain.filter((id) => id !== pluginId);
+    if (pluginId === "eq") {
+      this.resetEqDisabled(targetId, false);
+    } else {
+      this.resetCompState(targetId, false);
+    }
+    this.setFxChain(targetId, nextChain);
+    this.selection.clearWhere(
+      (s) =>
+        (s.kind === "fx-slot" && s.targetId === targetId && s.pluginId === pluginId) ||
+        (pluginId === "eq" && s.kind === "eq-band" && s.targetId === targetId),
+    );
+    const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
+    this.setStatusText(`Removed ${meta ? meta.name : pluginId}`);
+    return true;
+  }
+
+  moveFxPlugin(targetId: number, pluginId: FxPluginId, delta: -1 | 1): void {
+    const chain = [...this.getFxChain(targetId)];
+    const idx = chain.indexOf(pluginId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= chain.length) return;
+    const swapped = chain[nextIdx]!;
+    chain[nextIdx] = pluginId;
+    chain[idx] = swapped;
+    this.setFxChain(targetId, chain);
   }
 
   setCompParams(targetId: number, patch: Partial<TrackCompState>): void {
@@ -554,16 +686,6 @@ export class ProjectController {
     const preset = COMP_PRESETS.find((p) => p.name === presetName);
     if (!preset) return;
     this.setCompParams(targetId, { enabled: true, ...preset.state });
-  }
-
-  toggleFxOrder(targetId: number): void {
-    const next = !this.getFxCompBeforeEq(targetId);
-    if (targetId === MASTER_TRACK_ID) {
-      this.setMasterCompBeforeEq(next);
-    } else {
-      this.setTracks((t) => t.id === targetId, "compBeforeEq", next);
-    }
-    this.audio.commands.setFxOrder(targetId, next);
   }
 
   setEqEnabled(targetId: number, enabled: boolean): void {
