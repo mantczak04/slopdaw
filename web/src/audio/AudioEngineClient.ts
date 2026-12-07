@@ -1,8 +1,30 @@
 import workletUrl from "./worklet?worker&url";
+import RecordWorker from "../workers/recordWorker?worker";
 import { buildPeakPyramid, type PeakPyramid } from "./peaks";
-import { CommandRingWriter, createCommandRingBuffer, createTelemetryBuffer } from "./sab";
+import {
+  CommandRingWriter,
+  createCommandRingBuffer,
+  createRecRingBuffer,
+  createTelemetryBuffer,
+  MONITOR_TRACK_NONE,
+} from "./sab";
 
 const MAX_ASSETS = 128;
+
+export type MicChannelMode = 0 | 1 | 2; // 0 = Mono Ch 1, 1 = Mono Ch 2, 2 = Stereo
+
+export interface MicDeviceInfo {
+  readonly deviceId: string;
+  readonly label: string;
+}
+
+export interface RecordingResult {
+  readonly left: Float32Array;
+  readonly right: Float32Array;
+  readonly totalFrames: number;
+  readonly droppedFrames: number;
+  readonly opfs: boolean;
+}
 
 export interface DecodedAsset {
   readonly id: number;
@@ -17,8 +39,13 @@ export class AudioEngineClient {
   private node: AudioWorkletNode | null = null;
   private readonly cmdSab: SharedArrayBuffer;
   private readonly telemetrySab: SharedArrayBuffer;
+  private readonly recSab: SharedArrayBuffer;
   readonly commands: CommandRingWriter;
   readonly telemetry: Float32Array;
+  private recWorker: Worker | null = null;
+  private micStream: MediaStream | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
+  private onRecPeaks: ((peaks: Float32Array, totalFrames: number) => void) | null = null;
   private nextAssetId = 0;
   private readonly freeAssetIds: number[] = [];
   private initPromise: Promise<void> | null = null;
@@ -27,6 +54,7 @@ export class AudioEngineClient {
   constructor() {
     this.cmdSab = createCommandRingBuffer();
     this.telemetrySab = createTelemetryBuffer();
+    this.recSab = createRecRingBuffer();
     this.commands = new CommandRingWriter(this.cmdSab);
     this.telemetry = new Float32Array(this.telemetrySab);
   }
@@ -56,9 +84,11 @@ export class AudioEngineClient {
     const wasmBytes = await wasmResp.arrayBuffer();
 
     const node = new AudioWorkletNode(ctx, "slopdaw-processor", {
-      numberOfInputs: 0,
+      numberOfInputs: 1,
       numberOfOutputs: 1,
       outputChannelCount: [2],
+      channelCount: 2,
+      channelCountMode: "explicit",
     });
     node.connect(ctx.destination);
     this.node = node;
@@ -81,10 +111,150 @@ export class AudioEngineClient {
           wasmBytes,
           cmdSab: this.cmdSab,
           telemetrySab: this.telemetrySab,
+          recSab: this.recSab,
         },
         [wasmBytes],
       );
     });
+  }
+
+  private ensureRecordWorker(): Worker {
+    if (!this.recWorker) {
+      const worker = new RecordWorker();
+      worker.postMessage({ type: "init", recSab: this.recSab });
+      this.recWorker = worker;
+    }
+    return this.recWorker;
+  }
+
+  async listMicDevices(): Promise<MicDeviceInfo[]> {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    let idx = 1;
+    return devices
+      .filter((d) => d.kind === "audioinput")
+      .map((d) => ({
+        deviceId: d.deviceId,
+        label: d.label || `Microphone ${idx++}`,
+      }));
+  }
+
+  async enableMic(deviceId?: string): Promise<MicDeviceInfo[]> {
+    await this.ensureStarted();
+    const ctx = this.ctx!;
+    const node = this.node!;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Microphone capture is not supported in this browser");
+    }
+
+    this.disconnectMicStream();
+
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: { ideal: 2 },
+      sampleRate: { ideal: this.sampleRate },
+    };
+    if (deviceId) {
+      audioConstraints.deviceId = { exact: deviceId };
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    this.micStream = stream;
+    const source = ctx.createMediaStreamSource(stream);
+    source.connect(node);
+    this.micSource = source;
+
+    return this.listMicDevices();
+  }
+
+  private disconnectMicStream(): void {
+    if (this.micSource) {
+      this.micSource.disconnect();
+      this.micSource = null;
+    }
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        track.stop();
+      }
+      this.micStream = null;
+    }
+  }
+
+  disableMic(): void {
+    this.disconnectMicStream();
+    this.commands.setMonitorTrack(MONITOR_TRACK_NONE);
+  }
+
+  hasMicStream(): boolean {
+    return this.micStream !== null;
+  }
+
+  getAutoLatencySeconds(): number {
+    if (!this.ctx) return 0;
+    return (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0);
+  }
+
+  async startRecording(
+    takeId: number,
+    onPeaks: (peaks: Float32Array, totalFrames: number) => void,
+  ): Promise<{ opfs: boolean }> {
+    const worker = this.ensureRecordWorker();
+    this.onRecPeaks = onPeaks;
+
+    return new Promise<{ opfs: boolean }>((resolve) => {
+      const onMsg = (
+        ev: MessageEvent<{ type: string; takeId?: number; opfs?: boolean; peaks?: Float32Array; totalFrames?: number }>,
+      ) => {
+        if (ev.data.type === "peaks" && ev.data.peaks && ev.data.totalFrames !== undefined) {
+          this.onRecPeaks?.(ev.data.peaks, ev.data.totalFrames);
+        } else if (ev.data.type === "started" && ev.data.takeId === takeId) {
+          worker.removeEventListener("message", onMsg);
+          resolve({ opfs: Boolean(ev.data.opfs) });
+        }
+      };
+      worker.addEventListener("message", onMsg);
+      worker.postMessage({ type: "start", takeId });
+    });
+  }
+
+  async stopRecording(): Promise<RecordingResult> {
+    const worker = this.ensureRecordWorker();
+    return new Promise<RecordingResult>((resolve) => {
+      const onMsg = (
+        ev: MessageEvent<{
+          type: string;
+          peaks?: Float32Array;
+          left?: Float32Array;
+          right?: Float32Array;
+          totalFrames?: number;
+          droppedFrames?: number;
+          opfs?: boolean;
+        }>,
+      ) => {
+        if (ev.data.type === "peaks" && ev.data.peaks && ev.data.totalFrames !== undefined) {
+          this.onRecPeaks?.(ev.data.peaks, ev.data.totalFrames);
+        } else if (ev.data.type === "stopped") {
+          worker.removeEventListener("message", onMsg);
+          this.onRecPeaks = null;
+          resolve({
+            left: ev.data.left ?? new Float32Array(0),
+            right: ev.data.right ?? new Float32Array(0),
+            totalFrames: ev.data.totalFrames ?? 0,
+            droppedFrames: ev.data.droppedFrames ?? 0,
+            opfs: Boolean(ev.data.opfs),
+          });
+        }
+      };
+      worker.addEventListener("message", onMsg);
+      worker.postMessage({ type: "stop" });
+    });
+  }
+
+  async uploadRawAsset(name: string, left: Float32Array, right: Float32Array): Promise<DecodedAsset> {
+    await this.ensureStarted();
+    return this.uploadPcmAsset(name, left, right, this.sampleRate, Math.min(left.length, right.length));
   }
 
   async importAudioFile(file: File): Promise<DecodedAsset> {

@@ -1,6 +1,7 @@
 export const MAX_TRACKS = 32;
 export const MASTER_TRACK_ID = MAX_TRACKS;
 export const ANALYZER_NONE = 0xffff;
+export const MONITOR_TRACK_NONE = 0xffff;
 export const SPECTRUM_BINS = 128;
 export const TELEMETRY_HEADER = 7;
 export const TELEMETRY_SPECTRUM_PRE_OFFSET = TELEMETRY_HEADER + MAX_TRACKS * 4;
@@ -8,7 +9,13 @@ export const TELEMETRY_SPECTRUM_POST_OFFSET = TELEMETRY_SPECTRUM_PRE_OFFSET + SP
 export const COMP_TELEMETRY_STRIDE = 3;
 export const COMP_TELEMETRY_TARGETS = MAX_TRACKS + 1;
 export const TELEMETRY_COMP_OFFSET = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
-export const TELEMETRY_LEN = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
+export const WASM_TELEMETRY_LEN = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
+export const TELEMETRY_MIC_OFFSET = WASM_TELEMETRY_LEN;
+export const TELEMETRY_LEN = TELEMETRY_MIC_OFFSET + 3; // [micPeakL, micPeakR, micClipped]
+
+export const REC_RING_FRAMES = 65_536;
+export const REC_RING_MASK = REC_RING_FRAMES - 1;
+export const REC_HEADER_WORDS = 4; // [writeFrame, readFrame, droppedFrames, _pad]
 
 export const CMD_RING_CAPACITY = 1024;
 export const CMD_STRIDE_WORDS = 12;
@@ -34,6 +41,9 @@ export const enum CmdKind {
   SetAnalyzerTarget = 17,
   SetCompParams = 18,
   SetFxOrder = 19,
+  SetMonitorTrack = 20,
+  SetMicConfig = 21,
+  SetRecording = 22,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -43,6 +53,10 @@ export function createCommandRingBuffer(): SharedArrayBuffer {
 
 export function createTelemetryBuffer(): SharedArrayBuffer {
   return new SharedArrayBuffer(TELEMETRY_LEN * 4);
+}
+
+export function createRecRingBuffer(): SharedArrayBuffer {
+  return new SharedArrayBuffer((REC_HEADER_WORDS + REC_RING_FRAMES * 2) * 4);
 }
 
 export function splitU64(value: number): [number, number] {
@@ -75,6 +89,18 @@ export function readTelemetryCompInVu(view: Float32Array, targetId: number): num
 export function readTelemetryCompOutVu(view: Float32Array, targetId: number): number {
   const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
   return view[TELEMETRY_COMP_OFFSET + idx * COMP_TELEMETRY_STRIDE + 2] ?? -24;
+}
+
+export function readTelemetryMicPeakL(view: Float32Array): number {
+  return view[TELEMETRY_MIC_OFFSET] ?? 0;
+}
+
+export function readTelemetryMicPeakR(view: Float32Array): number {
+  return view[TELEMETRY_MIC_OFFSET + 1] ?? 0;
+}
+
+export function readTelemetryMicClip(view: Float32Array): boolean {
+  return (view[TELEMETRY_MIC_OFFSET + 2] ?? 0) > 0.5;
 }
 
 /** Main-thread lock-free SPSC producer for AudioWorklet commands. */
@@ -305,6 +331,28 @@ export class CommandRingWriter {
       u[b + 2] = compBeforeEq ? 1 : 0;
     });
   }
+
+  setMonitorTrack(trackId: number): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetMonitorTrack;
+      u[b + 1] = trackId >>> 0;
+    });
+  }
+
+  setMicConfig(gainLin: number, channelMode: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetMicConfig;
+      f[b + 1] = gainLin;
+      u[b + 2] = channelMode >>> 0;
+    });
+  }
+
+  setRecording(recording: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetRecording;
+      u[b + 1] = recording ? 1 : 0;
+    });
+  }
 }
 
 /** AudioWorklet-side lock-free SPSC consumer. Zero allocations per drain. */
@@ -329,5 +377,75 @@ export class CommandRingReader {
       readIdx = (readIdx + 1) % CMD_RING_CAPACITY;
       Atomics.store(this.header, 1, readIdx);
     }
+  }
+}
+
+/** AudioWorklet-side lock-free SPSC stereo PCM capture writer. Zero allocations per quantum. */
+export class RecRingWriter {
+  private readonly header: Int32Array;
+  private readonly data: Float32Array;
+
+  constructor(sab: SharedArrayBuffer) {
+    this.header = new Int32Array(sab, 0, REC_HEADER_WORDS);
+    this.data = new Float32Array(sab, REC_HEADER_WORDS * 4);
+  }
+
+  resetDropped(): void {
+    Atomics.store(this.header, 2, 0);
+  }
+
+  pushStereo(inL: Float32Array, inR: Float32Array, n: number): void {
+    const w = Atomics.load(this.header, 0) & REC_RING_MASK;
+    const r = Atomics.load(this.header, 1) & REC_RING_MASK;
+    const used = (w - r) & REC_RING_MASK;
+    const free = REC_RING_MASK - used;
+    const toWrite = Math.min(n, free);
+    if (toWrite < n) {
+      Atomics.add(this.header, 2, n - toWrite);
+    }
+    for (let i = 0; i < toWrite; i++) {
+      const slot = ((w + i) & REC_RING_MASK) * 2;
+      this.data[slot] = inL[i] ?? 0;
+      this.data[slot + 1] = inR[i] ?? 0;
+    }
+    Atomics.store(this.header, 0, (w + toWrite) & REC_RING_MASK);
+  }
+}
+
+/** Worker-side lock-free SPSC stereo PCM capture consumer. Zero allocations per drain. */
+export class RecRingReader {
+  private readonly header: Int32Array;
+  private readonly data: Float32Array;
+
+  constructor(sab: SharedArrayBuffer) {
+    this.header = new Int32Array(sab, 0, REC_HEADER_WORDS);
+    this.data = new Float32Array(sab, REC_HEADER_WORDS * 4);
+  }
+
+  clear(): void {
+    const w = Atomics.load(this.header, 0) & REC_RING_MASK;
+    Atomics.store(this.header, 1, w);
+    Atomics.store(this.header, 2, 0);
+  }
+
+  droppedFrames(): number {
+    return Atomics.load(this.header, 2);
+  }
+
+  drainInto(dstInterleaved: Float32Array): number {
+    const maxFrames = dstInterleaved.length >>> 1;
+    const r = Atomics.load(this.header, 1) & REC_RING_MASK;
+    const w = Atomics.load(this.header, 0) & REC_RING_MASK;
+    const avail = (w - r) & REC_RING_MASK;
+    const count = Math.min(avail, maxFrames);
+    for (let i = 0; i < count; i++) {
+      const slot = ((r + i) & REC_RING_MASK) * 2;
+      dstInterleaved[i * 2] = this.data[slot] ?? 0;
+      dstInterleaved[i * 2 + 1] = this.data[slot + 1] ?? 0;
+    }
+    if (count > 0) {
+      Atomics.store(this.header, 1, (r + count) & REC_RING_MASK);
+    }
+    return count;
   }
 }

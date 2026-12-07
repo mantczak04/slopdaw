@@ -1,4 +1,10 @@
-import { CmdKind, CommandRingReader, TELEMETRY_LEN } from "./sab";
+import {
+  CmdKind,
+  CommandRingReader,
+  RecRingWriter,
+  TELEMETRY_MIC_OFFSET,
+  WASM_TELEMETRY_LEN,
+} from "./sab";
 
 // Minimal AudioWorkletGlobalScope declarations so tsconfig stays clean without DOM/Worklet conflicts.
 declare class AudioWorkletProcessor {
@@ -11,6 +17,8 @@ declare const sampleRate: number;
 interface EngineWasmExports {
   memory: WebAssembly.Memory;
   engine_init(sr: number): void;
+  engine_in_l_ptr(): number;
+  engine_in_r_ptr(): number;
   engine_out_l_ptr(): number;
   engine_out_r_ptr(): number;
   engine_telemetry_ptr(): number;
@@ -68,22 +76,40 @@ interface EngineWasmExports {
     mix: number,
   ): void;
   engine_set_fx_order(targetId: number, compBeforeEq: number): void;
+  engine_set_monitor_track(trackId: number): void;
   engine_process(numSamples: number): void;
 }
 
 type WorkletMessage =
-  | { type: "init"; wasmBytes: ArrayBuffer; cmdSab: SharedArrayBuffer; telemetrySab: SharedArrayBuffer }
+  | {
+      type: "init";
+      wasmBytes: ArrayBuffer;
+      cmdSab: SharedArrayBuffer;
+      telemetrySab: SharedArrayBuffer;
+      recSab: SharedArrayBuffer;
+    }
   | { type: "loadAsset"; assetId: number; left: Float32Array; right: Float32Array }
   | { type: "freeAsset"; assetId: number };
 
 class SlopdawWorkletProcessor extends AudioWorkletProcessor {
   private wasm: EngineWasmExports | null = null;
   private cmdReader: CommandRingReader | null = null;
+  private recWriter: RecRingWriter | null = null;
   private telemetrySab: Float32Array | null = null;
+  private inLView: Float32Array | null = null;
+  private inRView: Float32Array | null = null;
   private outLView: Float32Array | null = null;
   private outRView: Float32Array | null = null;
   private telemetryWasmView: Float32Array | null = null;
   private cachedBuffer: ArrayBuffer | null = null;
+  private readonly micScratchL = new Float32Array(128);
+  private readonly micScratchR = new Float32Array(128);
+  private micInputGain = 1.0;
+  private micChannelMode = 0; // 0 = Mono Ch 1, 1 = Mono Ch 2, 2 = Stereo
+  private recording = false;
+  private micPeakL = 0;
+  private micPeakR = 0;
+  private micClip = 0;
   private readonly dispatchBound: (kind: number, base: number, u32: Uint32Array, f32: Float32Array) => void;
 
   constructor() {
@@ -101,6 +127,7 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
       exports.engine_init(sampleRate);
       this.wasm = exports;
       this.cmdReader = new CommandRingReader(msg.cmdSab);
+      this.recWriter = new RecRingWriter(msg.recSab);
       this.telemetrySab = new Float32Array(msg.telemetrySab);
       this.refreshViews();
       this.port.postMessage({ type: "ready", sampleRate });
@@ -133,9 +160,11 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
     if (!this.wasm) return;
     const buf = this.wasm.memory.buffer;
     this.cachedBuffer = buf;
+    this.inLView = new Float32Array(buf, this.wasm.engine_in_l_ptr(), 128);
+    this.inRView = new Float32Array(buf, this.wasm.engine_in_r_ptr(), 128);
     this.outLView = new Float32Array(buf, this.wasm.engine_out_l_ptr(), 128);
     this.outRView = new Float32Array(buf, this.wasm.engine_out_r_ptr(), 128);
-    this.telemetryWasmView = new Float32Array(buf, this.wasm.engine_telemetry_ptr(), TELEMETRY_LEN);
+    this.telemetryWasmView = new Float32Array(buf, this.wasm.engine_telemetry_ptr(), WASM_TELEMETRY_LEN);
   }
 
   private dispatchCommand(kind: number, b: number, u: Uint32Array, f: Float32Array): void {
@@ -229,10 +258,27 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
       case CmdKind.SetFxOrder:
         w.engine_set_fx_order(u[b + 1] ?? 0, u[b + 2] ?? 0);
         break;
+      case CmdKind.SetMonitorTrack:
+        w.engine_set_monitor_track(u[b + 1] ?? 0xffff);
+        break;
+      case CmdKind.SetMicConfig: {
+        const g = f[b + 1] ?? 1.0;
+        this.micInputGain = Number.isFinite(g) ? Math.max(0.06, Math.min(16.0, g)) : 1.0;
+        this.micChannelMode = u[b + 2] ?? 0;
+        break;
+      }
+      case CmdKind.SetRecording: {
+        const nextRec = (u[b + 1] ?? 0) !== 0;
+        if (nextRec && !this.recording) {
+          this.recWriter?.resetDropped();
+        }
+        this.recording = nextRec;
+        break;
+      }
     }
   }
 
-  override process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+  override process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
     const outBus = outputs[0];
     if (!outBus || outBus.length === 0) return true;
     const outL = outBus[0];
@@ -254,6 +300,58 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
     this.cmdReader.drain(this.dispatchBound);
 
     const n = outL.length;
+    const inBus = inputs[0];
+    const inCh0 = inBus?.[0];
+    const inCh1 = inBus?.[1];
+    const dstInL = this.inLView;
+    const dstInR = this.inRView;
+
+    if (inCh0 && dstInL && dstInR) {
+      const gain = this.micInputGain;
+      const mode = this.micChannelMode;
+      const srcR = inCh1 ?? inCh0;
+      let blockPeakL = 0;
+      let blockPeakR = 0;
+      let clipped = 0;
+
+      for (let i = 0; i < n; i++) {
+        const raw0 = (inCh0[i] ?? 0) * gain;
+        const raw1 = (srcR[i] ?? 0) * gain;
+        let sl = raw0;
+        let sr = raw1;
+        if (mode === 0) {
+          sr = raw0;
+        } else if (mode === 1) {
+          sl = raw1;
+          sr = raw1;
+        }
+        this.micScratchL[i] = sl;
+        this.micScratchR[i] = sr;
+        dstInL[i] = sl;
+        dstInR[i] = sr;
+
+        const al = Math.abs(sl);
+        const ar = Math.abs(sr);
+        if (al > blockPeakL) blockPeakL = al;
+        if (ar > blockPeakR) blockPeakR = ar;
+        if (al >= 0.99 || ar >= 0.99) clipped = 1;
+      }
+
+      this.micPeakL = Math.max(blockPeakL, this.micPeakL * 0.85);
+      this.micPeakR = Math.max(blockPeakR, this.micPeakR * 0.85);
+      this.micClip = clipped;
+
+      if (this.recording && this.recWriter) {
+        this.recWriter.pushStereo(this.micScratchL, this.micScratchR, n);
+      }
+    } else {
+      if (dstInL) dstInL.fill(0, 0, n);
+      if (dstInR) dstInR.fill(0, 0, n);
+      this.micPeakL *= 0.85;
+      this.micPeakR *= 0.85;
+      this.micClip = 0;
+    }
+
     w.engine_process(n);
 
     const srcL = this.outLView;
@@ -271,10 +369,13 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
 
     const srcTel = this.telemetryWasmView;
     if (srcTel) {
-      for (let i = 0; i < TELEMETRY_LEN; i++) {
+      for (let i = 0; i < WASM_TELEMETRY_LEN; i++) {
         this.telemetrySab[i] = srcTel[i] ?? 0;
       }
     }
+    this.telemetrySab[TELEMETRY_MIC_OFFSET] = this.micPeakL;
+    this.telemetrySab[TELEMETRY_MIC_OFFSET + 1] = this.micPeakR;
+    this.telemetrySab[TELEMETRY_MIC_OFFSET + 2] = this.micClip;
 
     return true;
   }

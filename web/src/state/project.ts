@@ -1,6 +1,11 @@
 import { createSignal } from "solid-js";
 import { createStore, type SetStoreFunction } from "solid-js/store";
-import { AudioEngineClient, type DecodedAsset } from "../audio/AudioEngineClient";
+import {
+  AudioEngineClient,
+  type DecodedAsset,
+  type MicChannelMode,
+  type MicDeviceInfo,
+} from "../audio/AudioEngineClient";
 import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
 import {
   createDefaultEqState,
@@ -12,7 +17,8 @@ import {
   type EqBandState,
   type TrackEqState,
 } from "../audio/eqMath";
-import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS } from "../audio/sab";
+import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS, MONITOR_TRACK_NONE, readTelemetryPlayhead } from "../audio/sab";
+import type { LiveRecordingPreview } from "../render/TimelineRenderer";
 import { SelectionManager, type Selectable } from "./selection";
 
 export interface ClipSelection extends Selectable {
@@ -67,6 +73,7 @@ export interface TrackState {
   pan: number;
   muted: boolean;
   solo: boolean;
+  armed: boolean;
   clips: ClipState[];
   eq: TrackEqState;
   comp: TrackCompState;
@@ -89,6 +96,13 @@ export class ProjectController {
   readonly assets = new Map<number, DecodedAsset>();
 
   private nextClipId = 1;
+  private nextTakeId = 1;
+  private recStartSample = 0;
+  private recTrackId: number | null = null;
+  private recTransitioning = false;
+  private liveRecBuf = new Float32Array(2048);
+  private liveRecBuckets = 0;
+  private liveRecLengthSamples = 0;
 
   readonly tracks: readonly TrackState[];
   private readonly setTracks: SetStoreFunction<TrackState[]>;
@@ -115,6 +129,27 @@ export class ProjectController {
 
   readonly playing: () => boolean;
   readonly setPlayingUi: (v: boolean) => void;
+
+  readonly recording: () => boolean;
+  private readonly setRecordingUi: (v: boolean) => void;
+
+  readonly micDevices: () => readonly MicDeviceInfo[];
+  private readonly setMicDevices: (v: readonly MicDeviceInfo[]) => void;
+
+  readonly selectedMicId: () => string;
+  private readonly setSelectedMicId: (v: string) => void;
+
+  readonly micChannelMode: () => MicChannelMode;
+  private readonly setMicChannelModeSignal: (v: MicChannelMode) => void;
+
+  readonly micGainDb: () => number;
+  private readonly setMicGainDbSignal: (v: number) => void;
+
+  readonly monitoring: () => boolean;
+  private readonly setMonitoringSignal: (v: boolean) => void;
+
+  readonly latencyOffsetMs: () => number;
+  private readonly setLatencyOffsetMsSignal: (v: number) => void;
 
   readonly loopEnabled: () => boolean;
   private readonly setLoopEnabledSignal: (v: boolean) => void;
@@ -143,6 +178,7 @@ export class ProjectController {
         pan: 0,
         muted: false,
         solo: false,
+        armed: false,
         clips: [],
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
@@ -156,6 +192,7 @@ export class ProjectController {
         pan: 0,
         muted: false,
         solo: false,
+        armed: false,
         clips: [],
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
@@ -195,6 +232,34 @@ export class ProjectController {
     const [playing, setPlaying] = createSignal(false);
     this.playing = playing;
     this.setPlayingUi = setPlaying;
+
+    const [recording, setRecordingUi] = createSignal(false);
+    this.recording = recording;
+    this.setRecordingUi = setRecordingUi;
+
+    const [micDevices, setMicDevices] = createSignal<readonly MicDeviceInfo[]>([]);
+    this.micDevices = micDevices;
+    this.setMicDevices = setMicDevices;
+
+    const [selectedMicId, setSelectedMicId] = createSignal("");
+    this.selectedMicId = selectedMicId;
+    this.setSelectedMicId = setSelectedMicId;
+
+    const [micChannelMode, setMicChannelModeSignal] = createSignal<MicChannelMode>(0);
+    this.micChannelMode = micChannelMode;
+    this.setMicChannelModeSignal = setMicChannelModeSignal;
+
+    const [micGainDb, setMicGainDbSignal] = createSignal(0);
+    this.micGainDb = micGainDb;
+    this.setMicGainDbSignal = setMicGainDbSignal;
+
+    const [monitoring, setMonitoringSignal] = createSignal(false);
+    this.monitoring = monitoring;
+    this.setMonitoringSignal = setMonitoringSignal;
+
+    const [latencyOffsetMs, setLatencyOffsetMsSignal] = createSignal(0);
+    this.latencyOffsetMs = latencyOffsetMs;
+    this.setLatencyOffsetMsSignal = setLatencyOffsetMsSignal;
 
     const [loopEnabled, setLoopEnabled] = createSignal(true);
     this.loopEnabled = loopEnabled;
@@ -306,9 +371,220 @@ export class ProjectController {
     }
     const front = this.focusedFxTarget();
     c.setAnalyzerTarget(front ?? ANALYZER_NONE);
+    const armed = this.armedTrack();
+    c.setMonitorTrack(this.monitoring() && armed ? armed.id : MONITOR_TRACK_NONE);
+    c.setMicConfig(10 ** (this.micGainDb() / 20), this.micChannelMode());
+  }
+
+  armedTrack(): TrackState | undefined {
+    return this.tracks.find((t) => t.armed);
+  }
+
+  getLiveRecPreview(): LiveRecordingPreview | null {
+    if (!this.recording() || this.recTrackId === null) return null;
+    return {
+      trackId: this.recTrackId,
+      startSample: this.recStartSample,
+      lengthSamples: this.liveRecLengthSamples,
+      blockSize: 64,
+      peaks: this.liveRecBuf,
+      bucketCount: this.liveRecBuckets,
+    };
+  }
+
+  private pushLiveRecPeaks(chunk: Float32Array, totalFrames: number): void {
+    this.liveRecLengthSamples = totalFrames;
+    const needed = this.liveRecBuckets * 2 + chunk.length;
+    if (needed > this.liveRecBuf.length) {
+      let nextLen = this.liveRecBuf.length;
+      while (nextLen < needed) nextLen *= 2;
+      const grown = new Float32Array(nextLen);
+      grown.set(this.liveRecBuf.subarray(0, this.liveRecBuckets * 2));
+      this.liveRecBuf = grown;
+    }
+    this.liveRecBuf.set(chunk, this.liveRecBuckets * 2);
+    this.liveRecBuckets += chunk.length >>> 1;
+  }
+
+  private syncMicConfigToEngine(): void {
+    this.audio.commands.setMicConfig(10 ** (this.micGainDb() / 20), this.micChannelMode());
+  }
+
+  async toggleTrackArm(trackId: number): Promise<void> {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+
+    if (this.recording()) {
+      await this.stopRecording();
+    }
+
+    if (track.armed) {
+      this.setTracks((t) => t.id === trackId, "armed", false);
+      this.audio.disableMic();
+      this.setStatusText(`Disarmed ${track.name}`);
+      return;
+    }
+
+    this.setTracks(() => true, "armed", false);
+    this.setTracks((t) => t.id === trackId, "armed", true);
+    try {
+      const devices = await this.audio.enableMic(this.selectedMicId() || undefined);
+      this.setMicDevices(devices);
+      this.syncMicConfigToEngine();
+      this.audio.commands.setMonitorTrack(this.monitoring() ? trackId : MONITOR_TRACK_NONE);
+      this.setStatusText(`Armed ${track.name} — press R or Rec to record`);
+    } catch (err) {
+      this.setTracks((t) => t.id === trackId, "armed", false);
+      this.setStatusText(`Mic error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async setMicDevice(deviceId: string): Promise<void> {
+    this.setSelectedMicId(deviceId);
+    if (this.armedTrack() && !this.recording()) {
+      try {
+        const devices = await this.audio.enableMic(deviceId || undefined);
+        this.setMicDevices(devices);
+        this.syncMicConfigToEngine();
+      } catch (err) {
+        this.setStatusText(`Mic switch error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  setMicChannelMode(mode: MicChannelMode): void {
+    this.setMicChannelModeSignal(mode);
+    this.syncMicConfigToEngine();
+  }
+
+  setMicGainDb(db: number): void {
+    const clamped = Math.max(-24, Math.min(24, Math.round(db * 10) / 10));
+    this.setMicGainDbSignal(clamped);
+    this.syncMicConfigToEngine();
+  }
+
+  toggleMonitoring(): void {
+    const next = !this.monitoring();
+    this.setMonitoringSignal(next);
+    const armed = this.armedTrack();
+    this.audio.commands.setMonitorTrack(next && armed ? armed.id : MONITOR_TRACK_NONE);
+  }
+
+  setLatencyOffsetMs(ms: number): void {
+    const clamped = Math.max(-100, Math.min(200, Math.round(ms)));
+    this.setLatencyOffsetMsSignal(clamped);
+  }
+
+  async toggleRecord(): Promise<void> {
+    if (this.recTransitioning) return;
+    if (this.recording()) {
+      await this.stopRecording();
+      return;
+    }
+
+    this.recTransitioning = true;
+    try {
+      await this.ensureAudioReady();
+      let armed = this.armedTrack();
+      if (!armed) {
+        const target =
+          this.tracks.find((t) => t.id === 1) ?? this.tracks[0] ?? this.tracks.find((t) => t.id === this.addTrack("Vocal"));
+        if (!target) return;
+        this.setTracks(() => true, "armed", false);
+        this.setTracks((t) => t.id === target.id, "armed", true);
+        armed = this.armedTrack();
+      }
+      if (!armed) return;
+
+      if (!this.audio.hasMicStream()) {
+        const devices = await this.audio.enableMic(this.selectedMicId() || undefined);
+        this.setMicDevices(devices);
+      }
+
+      this.syncMicConfigToEngine();
+      this.audio.commands.setMonitorTrack(this.monitoring() ? armed.id : MONITOR_TRACK_NONE);
+
+      const takeId = this.nextTakeId++;
+      this.recTrackId = armed.id;
+      this.recStartSample = readTelemetryPlayhead(this.audio.telemetry);
+      this.liveRecBuckets = 0;
+      this.liveRecLengthSamples = 0;
+
+      const { opfs } = await this.audio.startRecording(takeId, (peaks, totalFrames) => {
+        this.pushLiveRecPeaks(peaks, totalFrames);
+      });
+
+      this.audio.commands.setLoop(false, this.loopStartSample(), this.loopEndSample());
+      this.audio.commands.setRecording(true);
+      this.audio.commands.setPlaying(true);
+      this.setRecordingUi(true);
+      this.setPlayingUi(true);
+      this.setStatusText(`Recording on ${armed.name}${opfs ? " (OPFS)" : ""} — press R or Rec to stop`);
+    } catch (err) {
+      if (this.tracks.some((t) => t.armed) && !this.audio.hasMicStream()) {
+        this.setTracks(() => true, "armed", false);
+      }
+      this.recTrackId = null;
+      this.setRecordingUi(false);
+      this.setStatusText(`Mic error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.recTransitioning = false;
+    }
+  }
+
+  async stopRecording(): Promise<void> {
+    if (!this.recording()) return;
+    this.recTransitioning = true;
+    const targetTrackId = this.recTrackId;
+    const recStart = this.recStartSample;
+
+    try {
+      this.audio.commands.setRecording(false);
+      this.audio.commands.setPlaying(false);
+      this.audio.commands.setLoop(this.loopEnabled(), this.loopStartSample(), this.loopEndSample());
+      this.setRecordingUi(false);
+      this.setPlayingUi(false);
+
+      const res = await this.audio.stopRecording();
+      this.recTrackId = null;
+      this.liveRecBuckets = 0;
+      this.liveRecLengthSamples = 0;
+
+      if (res.totalFrames < 64 || targetTrackId === null || !this.tracks.some((t) => t.id === targetTrackId)) {
+        this.setStatusText("Recording too short — discarded");
+        return;
+      }
+
+      const sr = this.audio.sampleRate;
+      const autoSec = this.audio.getAutoLatencySeconds();
+      const totalCompSamples = Math.round((autoSec + this.latencyOffsetMs() / 1000) * sr);
+      const startSample = totalCompSamples < 0 ? Math.max(0, recStart + totalCompSamples) : recStart;
+      const offsetSample =
+        totalCompSamples > 0 ? Math.min(Math.max(0, res.totalFrames - 64), totalCompSamples) : 0;
+      const lengthSamples = Math.max(1, res.totalFrames - offsetSample);
+
+      const takeLabel = `take-${this.nextTakeId - 1}.wav`;
+      const asset = await this.audio.uploadRawAsset(takeLabel, res.left, res.right);
+      this.assets.set(asset.id, asset);
+      this.addClipToTrack(targetTrackId, asset, startSample, offsetSample, lengthSamples);
+      this.setLoopRange(0, Math.max(this.loopEndSample(), startSample + lengthSamples));
+
+      const durSec = (lengthSamples / sr).toFixed(1);
+      const compMs = Math.round((totalCompSamples / sr) * 1000);
+      const dropWarn = res.droppedFrames > 0 ? ` · ${res.droppedFrames} dropped` : "";
+      this.setStatusText(
+        `Recorded ${takeLabel} (${durSec}s${res.opfs ? ", OPFS" : ""}, lat ${compMs} ms${dropWarn})`,
+      );
+    } finally {
+      this.recTransitioning = false;
+    }
   }
 
   async togglePlay(): Promise<void> {
+    if (this.recording()) {
+      await this.stopRecording();
+      return;
+    }
     await this.ensureAudioReady();
     const next = !this.playing();
     this.setPlayingUi(next);
@@ -316,6 +592,9 @@ export class ProjectController {
   }
 
   async stopAndReturnToZero(): Promise<void> {
+    if (this.recording()) {
+      await this.stopRecording();
+    }
     await this.ensureAudioReady();
     this.setPlayingUi(false);
     this.audio.commands.setPlaying(false);
@@ -376,6 +655,7 @@ export class ProjectController {
       pan: 0,
       muted: false,
       solo: false,
+      armed: false,
       clips: [],
       eq: { ...createDefaultEqState(), enabled: false },
       comp: { ...createDefaultCompState(), enabled: false },
@@ -392,6 +672,12 @@ export class ProjectController {
 
   removeTrack(trackId: number): void {
     const track = this.tracks.find((t) => t.id === trackId);
+    if (track?.armed) {
+      if (this.recording()) {
+        void this.stopRecording();
+      }
+      this.audio.disableMic();
+    }
     const assetIds = new Set(track?.clips.map((c) => c.assetId) ?? []);
     this.selection.clearWhere(
       (s) =>
@@ -885,14 +1171,20 @@ export class ProjectController {
     this.setStatusText(`Loaded ${asset.name} — press Space to play`);
   }
 
-  private addClipToTrack(trackId: number, asset: DecodedAsset, startSample: number): void {
+  private addClipToTrack(
+    trackId: number,
+    asset: DecodedAsset,
+    startSample: number,
+    offsetSample = 0,
+    lengthSamples = asset.lengthSamples,
+  ): void {
     const clip: ClipState = {
       id: this.nextClipId++,
       assetId: asset.id,
       name: asset.name,
       startSample: Math.max(0, Math.round(startSample)),
-      offsetSample: 0,
-      lengthSamples: asset.lengthSamples,
+      offsetSample: Math.max(0, Math.round(offsetSample)),
+      lengthSamples: Math.max(1, Math.round(lengthSamples)),
       gainDb: 0,
     };
     this.setTracks((t) => t.id === trackId, "clips", (clips) => [...clips, clip]);

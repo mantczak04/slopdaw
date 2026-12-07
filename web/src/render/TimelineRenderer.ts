@@ -4,6 +4,15 @@ import { getSharedGpuDevice } from "./gpu";
 
 export const TRACK_HEIGHT_PX = 96;
 
+export interface LiveRecordingPreview {
+  readonly trackId: number;
+  readonly startSample: number;
+  readonly lengthSamples: number;
+  readonly blockSize: number;
+  readonly peaks: Float32Array;
+  readonly bucketCount: number;
+}
+
 export interface TimelineView {
   scrollSamples: number;
   samplesPerPixel: number;
@@ -175,10 +184,61 @@ export class TimelineRenderer {
     this.quadCount++;
   }
 
+  private pushWaveformBars(
+    visX0: number,
+    visX1: number,
+    clipY: number,
+    clipH: number,
+    startSample: number,
+    offsetSample: number,
+    lengthSamples: number,
+    data: Float32Array,
+    blockSize: number,
+    bucketCount: number,
+    view: TimelineView,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    if (bucketCount <= 0) return;
+    const waveTop = clipY + 8;
+    const waveH = clipH - 12;
+    const midY = waveTop + waveH * 0.5;
+    const halfH = waveH * 0.46;
+
+    const pxStart = Math.floor(visX0);
+    const pxEnd = Math.ceil(visX1);
+    for (let px = pxStart; px < pxEnd; px++) {
+      const sampleAtPx = view.scrollSamples + px * view.samplesPerPixel;
+      const sampleInClip = sampleAtPx - startSample;
+      if (sampleInClip < 0 || sampleInClip >= lengthSamples) continue;
+      const assetSample = sampleInClip + offsetSample;
+
+      const b0 = Math.floor(assetSample / blockSize);
+      const b1 = Math.max(b0 + 1, Math.ceil((assetSample + view.samplesPerPixel) / blockSize));
+      let minV = 0;
+      let maxV = 0;
+      const clampedB0 = Math.max(0, Math.min(bucketCount - 1, b0));
+      const clampedB1 = Math.max(clampedB0 + 1, Math.min(bucketCount, b1));
+      for (let idx = clampedB0; idx < clampedB1; idx++) {
+        const lo = data[idx * 2] ?? 0;
+        const hi = data[idx * 2 + 1] ?? 0;
+        if (lo < minV) minV = lo;
+        if (hi > maxV) maxV = hi;
+      }
+      const topY = midY - maxV * halfH;
+      const botY = midY - minV * halfH;
+      const barH = Math.max(1.2, botY - topY);
+      this.pushQuad(px, topY, 1, barH, r, g, b, a);
+    }
+  }
+
   render(
     view: TimelineView,
     tracks: readonly TrackState[],
     getPeaks: (assetId: number) => PeakPyramid | undefined,
+    liveRec?: LiveRecordingPreview | null,
   ): void {
     const dpr = window.devicePixelRatio || 1;
     const cssW = this.canvas.clientWidth;
@@ -280,37 +340,23 @@ export class TimelineRenderer {
         const peaks = getPeaks(clip.assetId);
         if (peaks) {
           const level = selectPeakLevel(peaks, view.samplesPerPixel);
-          const data = level.data;
-          const bucketCount = data.length >>> 1;
-          const waveTop = clipY + 8;
-          const waveH = clipH - 12;
-          const midY = waveTop + waveH * 0.5;
-          const halfH = waveH * 0.46;
-
-          const pxStart = Math.floor(visX0);
-          const pxEnd = Math.ceil(visX1);
-          for (let px = pxStart; px < pxEnd; px++) {
-            const sampleAtPx = view.scrollSamples + px * view.samplesPerPixel;
-            const localSample = sampleAtPx - clip.startSample + clip.offsetSample;
-            if (localSample < 0 || localSample >= clip.lengthSamples) continue;
-
-            const b0 = Math.floor(localSample / level.blockSize);
-            const b1 = Math.max(b0 + 1, Math.ceil((localSample + view.samplesPerPixel) / level.blockSize));
-            let minV = 0;
-            let maxV = 0;
-            const clampedB0 = Math.max(0, Math.min(bucketCount - 1, b0));
-            const clampedB1 = Math.max(clampedB0 + 1, Math.min(bucketCount, b1));
-            for (let b = clampedB0; b < clampedB1; b++) {
-              const lo = data[b * 2] ?? 0;
-              const hi = data[b * 2 + 1] ?? 0;
-              if (lo < minV) minV = lo;
-              if (hi > maxV) maxV = hi;
-            }
-            const topY = midY - maxV * halfH;
-            const botY = midY - minV * halfH;
-            const barH = Math.max(1.2, botY - topY);
-            this.pushQuad(px, topY, 1, barH, waveR, waveG, waveB, waveA);
-          }
+          this.pushWaveformBars(
+            visX0,
+            visX1,
+            clipY,
+            clipH,
+            clip.startSample,
+            clip.offsetSample,
+            clip.lengthSamples,
+            level.data,
+            level.blockSize,
+            level.data.length >>> 1,
+            view,
+            waveR,
+            waveG,
+            waveB,
+            waveA,
+          );
         }
 
         // Clip borders drawn on top of waveform bars
@@ -332,6 +378,40 @@ export class TimelineRenderer {
           if (x1 <= cssW + 1) {
             this.pushQuad(Math.min(cssW, x1) - 1, clipY, 1, clipH, cr, cg, cb, 0.5);
           }
+        }
+      }
+      if (liveRec && liveRec.trackId === track.id && liveRec.lengthSamples > 0) {
+        const rx0 = (liveRec.startSample - view.scrollSamples) / view.samplesPerPixel;
+        const rx1 = (liveRec.startSample + liveRec.lengthSamples - view.scrollSamples) / view.samplesPerPixel;
+        if (rx1 >= 0 && rx0 <= cssW) {
+          const visX0 = Math.max(0, rx0);
+          const visX1 = Math.min(cssW, rx1);
+          const visW = visX1 - visX0;
+          const clipY = laneY + 4;
+          const clipH = TRACK_HEIGHT_PX - 9;
+
+          this.pushQuad(visX0, clipY, visW, clipH, 0.36, 0.08, 0.13, 0.88);
+          this.pushQuad(visX0, clipY, visW, 3, 0.96, 0.25, 0.37, 0.98);
+          this.pushWaveformBars(
+            visX0,
+            visX1,
+            clipY,
+            clipH,
+            liveRec.startSample,
+            0,
+            liveRec.lengthSamples,
+            liveRec.peaks,
+            liveRec.blockSize,
+            liveRec.bucketCount,
+            view,
+            0.98,
+            0.46,
+            0.55,
+            0.95,
+          );
+          this.pushQuad(visX0, clipY + clipH - 1, visW, 1, 0.96, 0.25, 0.37, 0.75);
+          if (rx0 >= -1) this.pushQuad(Math.max(0, rx0), clipY, 1, clipH, 0.96, 0.25, 0.37, 0.85);
+          if (rx1 <= cssW + 1) this.pushQuad(Math.min(cssW, rx1) - 1, clipY, 1, clipH, 0.96, 0.25, 0.37, 0.85);
         }
       }
     }

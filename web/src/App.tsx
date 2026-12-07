@@ -1,5 +1,14 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { MASTER_TRACK_ID, readTelemetryPlayhead, readTelemetryPlaying, TELEMETRY_HEADER } from "./audio/sab";
+import type { MicChannelMode } from "./audio/AudioEngineClient";
+import {
+  MASTER_TRACK_ID,
+  readTelemetryMicClip,
+  readTelemetryMicPeakL,
+  readTelemetryMicPeakR,
+  readTelemetryPlayhead,
+  readTelemetryPlaying,
+  TELEMETRY_HEADER,
+} from "./audio/sab";
 import { TimelineRenderer, TRACK_HEIGHT_PX } from "./render/TimelineRenderer";
 import { ProjectController, type ClipState } from "./state/project";
 import { FxPanel } from "./ui/FxPanel";
@@ -47,6 +56,10 @@ export default function App() {
   let timeReadoutEl: HTMLDivElement | undefined;
   let masterMeterL: HTMLDivElement | undefined;
   let masterMeterR: HTMLDivElement | undefined;
+  let micMeterL: HTMLDivElement | undefined;
+  let micMeterR: HTMLDivElement | undefined;
+  let micClipEl: HTMLButtonElement | undefined;
+  let micClipLatched = false;
   const trackMeterL = new Map<number, HTMLDivElement>();
   const trackMeterR = new Map<number, HTMLDivElement>();
 
@@ -119,6 +132,18 @@ export default function App() {
         const v = Math.min(1, tel[4] ?? 0);
         masterMeterR.style.transform = `scaleX(${v})`;
       }
+      if (micMeterL) {
+        micMeterL.style.transform = `scaleX(${Math.min(1, readTelemetryMicPeakL(tel))})`;
+      }
+      if (micMeterR) {
+        micMeterR.style.transform = `scaleX(${Math.min(1, readTelemetryMicPeakR(tel))})`;
+      }
+      if (micClipEl) {
+        if (readTelemetryMicClip(tel)) {
+          micClipLatched = true;
+        }
+        micClipEl.classList.toggle("clipped", micClipLatched);
+      }
       for (const [trackId, elL] of trackMeterL) {
         const base = TELEMETRY_HEADER + trackId * 4;
         elL.style.transform = `scaleX(${Math.min(1, tel[base] ?? 0)})`;
@@ -144,6 +169,7 @@ export default function App() {
         },
         project.tracks,
         (assetId) => project.assets.get(assetId)?.peaks,
+        project.getLiveRecPreview(),
       );
 
       for (const tick of eqRenderTicks.values()) {
@@ -172,6 +198,9 @@ export default function App() {
         project.toggleLoop();
       } else if (e.key === "c" || e.key === "C") {
         project.toggleMetronome();
+      } else if (e.key === "r" || e.key === "R") {
+        e.preventDefault();
+        void project.toggleRecord();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         if (project.selection.removeSelected()) {
           e.preventDefault();
@@ -370,6 +399,13 @@ export default function App() {
             {project.playing() ? "Pause" : "Play"}
           </button>
           <button
+            class={`btn rec-btn ${project.recording() ? "recording" : ""}`}
+            title="Record / Stop (R)"
+            onClick={() => void project.toggleRecord()}
+          >
+            {project.recording() ? "● Stop Rec" : "● Rec"}
+          </button>
+          <button
             class={`btn ${project.loopEnabled() ? "active" : ""}`}
             title="Toggle Loop (L)"
             onClick={() => project.toggleLoop()}
@@ -463,6 +499,131 @@ export default function App() {
         </div>
       </header>
 
+      <Show when={project.armedTrack()}>
+        {(track) => (
+          <div class="mic-bar">
+            <span class="mic-armed-pill">
+              <span class="mic-armed-dot" />
+              REC · {track().name}
+            </span>
+
+            <select
+              class="mic-select"
+              aria-label="Microphone Input Device"
+              value={project.selectedMicId()}
+              disabled={project.recording()}
+              onChange={(e) => void project.setMicDevice(e.currentTarget.value)}
+            >
+              <option value="">Default Microphone</option>
+              <For each={project.micDevices()}>
+                {(dev) => <option value={dev.deviceId}>{dev.label}</option>}
+              </For>
+            </select>
+
+            <select
+              class="mic-select mic-ch-select"
+              aria-label="Input Channel Mode"
+              value={String(project.micChannelMode())}
+              onChange={(e) => project.setMicChannelMode(Number(e.currentTarget.value) as MicChannelMode)}
+            >
+              <option value="0">Ch 1 (Mono)</option>
+              <option value="1">Ch 2 (Mono)</option>
+              <option value="2">Stereo (1+2)</option>
+            </select>
+
+            <div class="mic-gain-box" title="Input Gain Trim (double-click to reset)">
+              <span class="mic-label">IN GAIN</span>
+              <input
+                class="slider-sm"
+                type="range"
+                min="-24"
+                max="24"
+                step="0.5"
+                value={project.micGainDb()}
+                onInput={(e) => project.setMicGainDb(Number.parseFloat(e.currentTarget.value))}
+                onDblClick={() => project.setMicGainDb(0)}
+              />
+              <span class="control-val">{formatDb(project.micGainDb())}</span>
+            </div>
+
+            <div class="mic-meter-box">
+              <div class="mic-meter-stack">
+                <div class="meter-track">
+                  <div
+                    class="meter-fill"
+                    ref={(el) => {
+                      micMeterL = el;
+                      onCleanup(() => {
+                        micMeterL = undefined;
+                      });
+                    }}
+                  />
+                </div>
+                <div class="meter-track">
+                  <div
+                    class="meter-fill"
+                    ref={(el) => {
+                      micMeterR = el;
+                      onCleanup(() => {
+                        micMeterR = undefined;
+                      });
+                    }}
+                  />
+                </div>
+              </div>
+              <button
+                class="mic-clip-led"
+                title="Input Clip Indicator (click to reset)"
+                ref={(el) => {
+                  micClipEl = el;
+                  micClipLatched = false;
+                  onCleanup(() => {
+                    micClipEl = undefined;
+                    micClipLatched = false;
+                  });
+                }}
+                onClick={() => {
+                  micClipLatched = false;
+                  micClipEl?.classList.remove("clipped");
+                }}
+              >
+                CLIP
+              </button>
+            </div>
+
+            <button
+              class={`btn mic-mon-btn ${project.monitoring() ? "mon-on" : ""}`}
+              title="Toggle Live Input Monitoring (use headphones to avoid feedback)"
+              onClick={() => project.toggleMonitoring()}
+            >
+              {project.monitoring() ? "Mon: On" : "Mon: Off"}
+            </button>
+
+            <div class="spacer" />
+
+            <div
+              class="mic-lat-box"
+              title={`Manual latency offset on top of auto WebAudio latency (~${Math.round(project.audio.getAutoLatencySeconds() * 1000)} ms)`}
+            >
+              <label for="lat-offset-input">Lat (ms)</label>
+              <input
+                id="lat-offset-input"
+                class="lat-input"
+                type="number"
+                min="-100"
+                max="200"
+                step="1"
+                value={project.latencyOffsetMs()}
+                onInput={(e) => {
+                  const val = Number.parseFloat(e.currentTarget.value);
+                  if (Number.isFinite(val)) project.setLatencyOffsetMs(val);
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </Show>
+
       <div class="workspace">
         <aside class="track-sidebar">
           <div class="sidebar-ruler-spacer">
@@ -471,7 +632,7 @@ export default function App() {
           </div>
           <For each={project.tracks}>
             {(track) => (
-              <div class="track-header">
+              <div class={`track-header ${track.armed ? "armed" : ""}`}>
                 <div class="track-color-bar" style={{ background: track.color }} />
                 <div class="track-top-row">
                   <input
@@ -479,6 +640,13 @@ export default function App() {
                     value={track.name}
                     onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
                   />
+                  <button
+                    class={`mini-btn rec-arm-btn ${track.armed ? "rec-arm-on" : ""}`}
+                    title={track.armed ? "Disarm Track" : "Arm Track for Mic Recording"}
+                    onClick={() => void project.toggleTrackArm(track.id)}
+                  >
+                    R
+                  </button>
                   <button
                     class={`mini-btn fx-btn ${project.hasActiveFx(track.fxChain, track.eq, track.comp) ? "fx-has-active" : ""} ${
                       project.isFxOpen(track.id) ? "fx-open" : ""
@@ -598,7 +766,7 @@ export default function App() {
               onContextMenu={handleCanvasContextMenu}
               onWheel={handleTimelineWheel}
             />
-            <Show when={!hasAnyClips() || draggingFiles()}>
+            <Show when={(!hasAnyClips() && !project.recording()) || draggingFiles()}>
               <div class={`drop-overlay ${draggingFiles() ? "dragging" : ""}`}>
                 <div class="drop-hint">
                   <strong>{draggingFiles() ? "Drop audio file to import" : "Drop WAV / MP3 / FLAC / OGG here"}</strong>
@@ -655,7 +823,7 @@ export default function App() {
         <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
         <span>{project.statusText()}</span>
         <div class="spacer" />
-        <span>Space: Play · Enter: RTZ · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+        <span>Space: Play · R: Rec · Enter: RTZ · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
       </footer>
     </div>
   );

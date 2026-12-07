@@ -1,6 +1,6 @@
 # web
 
-Browser frontend: SolidJS UI shell, WebGPU (WGSL) timeline/waveform renderer, and AudioWorklet/SAB bridge.
+Browser frontend: SolidJS UI shell, WebGPU (WGSL) timeline/waveform renderer, AudioWorklet/SAB bridge, and OPFS mic recording worker.
 
 ## Purpose
 - Hosts the interactive DAW UI (`src/App.tsx`, `src/ui/`), 60–120 FPS WebGPU renderer (`src/render/`), real-time audio bridge (`src/audio/`), and project state (`src/state/`).
@@ -9,6 +9,7 @@ Browser frontend: SolidJS UI shell, WebGPU (WGSL) timeline/waveform renderer, an
 ## Entry Points
 - `index.html` -> `src/index.tsx` -> `src/App.tsx`
 - `src/audio/AudioEngineClient.ts` + `src/audio/worklet.ts` + `src/audio/sab.ts` + `src/audio/peaks.ts` + `src/audio/eqMath.ts` + `src/audio/compPresets.ts`
+- `src/workers/recordWorker.ts` — OPFS `SyncAccessHandle` / fallback streaming capture worker reading lock-free `RecRingReader`.
 - `src/render/gpu.ts` + `src/render/TimelineRenderer.ts` + `src/render/EqRenderer.ts` — shared WebGPU device + instanced WGSL timeline & Pro-Q 3 FFT/EQ shader (with Canvas2D fallbacks).
 - `src/state/project.ts` + `src/state/selection.ts` — reactive project controller (`createStore` for tracks/masterEq) and unified `Selectable` / `SelectionManager` synced to the SAB command ring.
 - `src/ui/FxPanel.tsx` + `src/ui/ProEqView.tsx` + `src/ui/Cla2aView.tsx` + `src/ui/Knob.tsx` — Reaper-style floating FX windows with left FX chain sidebar / `+ Add Plugin` picker and `Pro-EQ` + `CLA-2A` views.
