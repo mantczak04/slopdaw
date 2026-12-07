@@ -173,20 +173,20 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
   // 7. Composite Pro-Q 3 golden EQ curve + glow + area fill
   let tot_db = sample_curve(256u, ux);
   let tot_y = db_to_y(tot_db);
-  let active = u.flags.z > 0.5;
-  let curve_col = select(vec3<f32>(0.44, 0.50, 0.60), vec3<f32>(0.97, 0.77, 0.26), active);
-  let core_col = select(vec3<f32>(0.62, 0.68, 0.76), vec3<f32>(1.0, 0.90, 0.56), active);
+  let eq_on = u.flags.z > 0.5;
+  let curve_col = select(vec3<f32>(0.44, 0.50, 0.60), vec3<f32>(0.97, 0.77, 0.26), eq_on);
+  let core_col = select(vec3<f32>(0.62, 0.68, 0.76), vec3<f32>(1.0, 0.90, 0.56), eq_on);
 
   let top_tot = min(tot_y, zero_y);
   let bot_tot = max(tot_y, zero_y);
   if (frag_pos.y >= top_tot && frag_pos.y <= bot_tot) {
     let amp_norm = clamp(abs(tot_db) / range_db, 0.0, 1.0);
-    let fill_a = select(0.05, mix(0.08, 0.20, amp_norm), active);
+    let fill_a = select(0.05, mix(0.08, 0.20, amp_norm), eq_on);
     col = mix(col, curve_col, fill_a);
   }
 
   let d_tot = curve_dist_css(256u, frag_pos.xy, ux, inv_w);
-  if (active) {
+  if (eq_on) {
     let glow = exp(-d_tot * 0.34) * 0.42;
     col = col + curve_col * glow;
   }
