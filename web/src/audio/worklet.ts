@@ -57,6 +57,17 @@ interface EngineWasmExports {
     q: number,
   ): void;
   engine_set_analyzer_target(targetId: number): void;
+  engine_set_comp_params(
+    targetId: number,
+    enabled: number,
+    limitMode: number,
+    analogMode: number,
+    peakReduction: number,
+    gain: number,
+    hiFreq: number,
+    mix: number,
+  ): void;
+  engine_set_fx_order(targetId: number, compBeforeEq: number): void;
   engine_process(numSamples: number): void;
 }
 
@@ -202,6 +213,21 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
         break;
       case CmdKind.SetAnalyzerTarget:
         w.engine_set_analyzer_target(u[b + 1] ?? 0);
+        break;
+      case CmdKind.SetCompParams:
+        w.engine_set_comp_params(
+          u[b + 1] ?? 0,
+          u[b + 2] ?? 1,
+          u[b + 3] ?? 0,
+          u[b + 4] ?? 0,
+          f[b + 5] ?? 0,
+          f[b + 6] ?? 40,
+          f[b + 7] ?? 100,
+          f[b + 8] ?? 1,
+        );
+        break;
+      case CmdKind.SetFxOrder:
+        w.engine_set_fx_order(u[b + 1] ?? 0, u[b + 2] ?? 0);
         break;
     }
   }

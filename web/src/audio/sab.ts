@@ -5,7 +5,10 @@ export const SPECTRUM_BINS = 128;
 export const TELEMETRY_HEADER = 7;
 export const TELEMETRY_SPECTRUM_PRE_OFFSET = TELEMETRY_HEADER + MAX_TRACKS * 4;
 export const TELEMETRY_SPECTRUM_POST_OFFSET = TELEMETRY_SPECTRUM_PRE_OFFSET + SPECTRUM_BINS;
-export const TELEMETRY_LEN = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
+export const COMP_TELEMETRY_STRIDE = 3;
+export const COMP_TELEMETRY_TARGETS = MAX_TRACKS + 1;
+export const TELEMETRY_COMP_OFFSET = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
+export const TELEMETRY_LEN = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
 
 export const CMD_RING_CAPACITY = 1024;
 export const CMD_STRIDE_WORDS = 12;
@@ -29,6 +32,8 @@ export const enum CmdKind {
   SetEqOutputGain = 15,
   SetEqBand = 16,
   SetAnalyzerTarget = 17,
+  SetCompParams = 18,
+  SetFxOrder = 19,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -55,6 +60,21 @@ export function readTelemetryPlayhead(view: Float32Array): number {
 
 export function readTelemetryPlaying(view: Float32Array): boolean {
   return (view[2] ?? 0) > 0.5;
+}
+
+export function readTelemetryCompGr(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_COMP_OFFSET + idx * COMP_TELEMETRY_STRIDE] ?? 0;
+}
+
+export function readTelemetryCompInVu(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_COMP_OFFSET + idx * COMP_TELEMETRY_STRIDE + 1] ?? -24;
+}
+
+export function readTelemetryCompOutVu(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_COMP_OFFSET + idx * COMP_TELEMETRY_STRIDE + 2] ?? -24;
 }
 
 /** Main-thread lock-free SPSC producer for AudioWorklet commands. */
@@ -252,6 +272,37 @@ export class CommandRingWriter {
     this.push((b, u) => {
       u[b] = CmdKind.SetAnalyzerTarget;
       u[b + 1] = targetId >>> 0;
+    });
+  }
+
+  setCompParams(
+    targetId: number,
+    enabled: boolean,
+    limitMode: number,
+    analogMode: number,
+    peakReduction: number,
+    gain: number,
+    hiFreq: number,
+    mix: number,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetCompParams;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = enabled ? 1 : 0;
+      u[b + 3] = limitMode >>> 0;
+      u[b + 4] = analogMode >>> 0;
+      f[b + 5] = peakReduction;
+      f[b + 6] = gain;
+      f[b + 7] = hiFreq;
+      f[b + 8] = mix;
+    });
+  }
+
+  setFxOrder(targetId: number, compBeforeEq: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetFxOrder;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = compBeforeEq ? 1 : 0;
     });
   }
 }

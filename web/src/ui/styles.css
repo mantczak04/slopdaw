@@ -630,17 +630,53 @@ input[type="range"] {
   border-radius: 50%;
 }
 
+.fx-chain-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .fx-plugin-tab {
   display: flex;
   align-items: center;
   gap: 6px;
-  background: #1a202e;
-  border: 1px solid #354057;
+  background: #141925;
+  border: 1px solid #2a3346;
   border-radius: 5px;
   padding: 3px 9px;
   font-size: 11px;
   font-weight: 700;
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.fx-plugin-tab:hover {
+  border-color: #3e4c68;
+  color: var(--text-0);
+}
+
+.fx-plugin-tab.active {
+  background: #1e2638;
+  border-color: #4f6083;
   color: #f8fafc;
+}
+
+.fx-order-btn {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+  line-height: 20px;
+}
+
+.fx-chain-order-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-1);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 8px;
 }
 
 .fx-led {
@@ -991,4 +1027,330 @@ input[type="range"] {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-0);
+}
+
+/* Waves CLA-2A Style Optical Compressor Faceplate */
+.cla-faceplate {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 20px 14px;
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.08), transparent 65%),
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.014) 0px,
+      rgba(255, 255, 255, 0.014) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    linear-gradient(180deg, #353b47 0%, #272c36 52%, #1d2129 100%);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cla-faceplate.bypassed .cla-main-deck {
+  opacity: 0.62;
+}
+
+.cla-screw {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #64748b, #1e2430 75%);
+  border: 1px solid #11151d;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.2);
+}
+
+.cla-screw.tl { top: 6px; left: 6px; }
+.cla-screw.tr { top: 6px; right: 6px; }
+.cla-screw.bl { bottom: 6px; left: 6px; }
+.cla-screw.br { bottom: 6px; right: 6px; }
+
+.cla-top-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  padding-bottom: 8px;
+}
+
+.cla-brand-plate {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cla-model {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #f1f5f9;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+}
+
+.cla-subtitle {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #94a3b8;
+}
+
+.cla-jewel-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: rgba(12, 15, 20, 0.55);
+  border: 1px solid #3f4859;
+  border-radius: 16px;
+  padding: 4px 11px 4px 8px;
+  cursor: pointer;
+}
+
+.cla-jewel-lamp {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #472419;
+  border: 1px solid #1e100b;
+  transition: box-shadow 0.12s, background 0.12s;
+}
+
+.cla-jewel-btn.on .cla-jewel-lamp {
+  background: radial-gradient(circle at 35% 35%, #fef08a, #f97316 68%, #9a3412);
+  box-shadow: 0 0 10px rgba(249, 115, 22, 0.9), 0 0 3px #fde047;
+}
+
+.cla-jewel-label {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #cbd5e1;
+}
+
+.cla-main-deck {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 1.28fr 1fr;
+  align-items: center;
+  gap: 14px;
+  min-height: 0;
+}
+
+.cla-side-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.cla-center-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.cla-toggle-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(14, 17, 24, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+
+.cla-toggle-txt {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #64748b;
+}
+
+.cla-toggle-txt.active {
+  color: #f5c542;
+}
+
+.cla-metal-switch {
+  width: 30px;
+  height: 16px;
+  border-radius: 8px;
+  background: #141820;
+  border: 1px solid #475569;
+  position: relative;
+  cursor: pointer;
+}
+
+.cla-metal-switch:disabled {
+  cursor: not-allowed;
+}
+
+.cla-switch-bat {
+  position: absolute;
+  top: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #f8fafc, #94a3b8);
+  transition: left 0.12s ease;
+}
+
+.cla-metal-switch.up .cla-switch-bat {
+  left: 3px;
+}
+
+.cla-metal-switch.down .cla-switch-bat {
+  left: 15px;
+}
+
+.cla-ratio-badge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: rgba(14, 17, 24, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 3px 12px;
+}
+
+.cla-ratio-kicker {
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #94a3b8;
+}
+
+.cla-ratio-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #f5c542;
+}
+
+.cla-dial-block {
+  display: flex;
+  align-items: center;
+  cursor: ns-resize;
+  user-select: none;
+}
+
+.cla-dial-block.lg {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cla-dial-block.sm {
+  flex-direction: row;
+  gap: 6px;
+}
+
+.cla-dial-block.disabled {
+  cursor: not-allowed;
+}
+
+.cla-dial-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 8px;
+  font-weight: 700;
+  fill: #cbd5e1;
+}
+
+.cla-dial-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.cla-dial-block.sm .cla-dial-caption {
+  align-items: flex-start;
+  min-width: 58px;
+}
+
+.cla-dial-label {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #cbd5e1;
+}
+
+.cla-dial-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.cla-vu-bezel {
+  width: 100%;
+  max-width: 266px;
+  background: #101319;
+  border: 2px solid #090b0f;
+  border-radius: 8px;
+  padding: 6px 8px;
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.8), 0 1px 0 rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cla-vu-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.cla-vu-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 8.5px;
+  font-weight: 800;
+}
+
+.cla-vu-tag {
+  font-size: 7.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  fill: #272013;
+}
+
+.cla-vu-plus {
+  font-size: 8px;
+  font-weight: 800;
+  fill: #b91c1c;
+}
+
+.cla-vu-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cla-gr-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fbbf24;
+}
+
+.cla-center-utils {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+
+.cla-analog-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
 }
