@@ -16,9 +16,7 @@ Read these before making changes:
 
 ## Status
 
-Specification and architecture are defined; code is not scaffolded yet.
-
-Next milestone (**M0**): scaffold the Rust + Web workspace, `scripts/check.sh`, and CI on `main`, then update the Commands section below.
+**M0** workspace, `scripts/check.sh`, and CI are live. Next milestone (**M1**): playable v0.1 MVP (Rust/WASM `AudioWorklet` engine, audio import, multi-track playback/mixer, WebGPU waveform timeline).
 
 ## Stack
 
@@ -31,8 +29,6 @@ Next milestone (**M0**): scaffold the Rust + Web workspace, `scripts/check.sh`, 
 
 ## Layout
 
-Planned layout (created in M0):
-
 - `crates/dsp/` — zero-alloc Rust DSP core, SIMD kernels, built-in plugins.
 - `crates/engine-wasm/` — WASM ABI bindings for real-time worklet and offline render.
 - `web/` — Vite + TypeScript + SolidJS UI, WebGPU renderer, audio/storage workers.
@@ -42,7 +38,8 @@ Each unit (`crates/*`, `web/`) gets its own `AGENTS.md` (under 100 lines: purpos
 
 ## Commands
 
-None yet. Once `scripts/check.sh` exists, run it after every change; work is not done until it passes.
+- `./scripts/check.sh` — full repo verification (Rust fmt, clippy native + wasm32, tests, WASM release build, TS typecheck, Vite build). Run after every change; work is not done until it passes.
+- `npm --prefix web run dev` — start local dev server with COOP/COEP headers.
 
 ## Rules
 

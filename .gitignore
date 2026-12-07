@@ -7,6 +7,14 @@
 .claude/settings.local.json
 CLAUDE.local.md
 
+# rust
+/target/
+
+# web
+web/node_modules/
+web/dist/
+web/public/wasm/
+
 # os / editor
 .DS_Store
 Thumbs.db
