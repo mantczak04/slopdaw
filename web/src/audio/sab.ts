@@ -1,0 +1,225 @@
+export const MAX_TRACKS = 32;
+export const TELEMETRY_HEADER = 7;
+export const TELEMETRY_LEN = TELEMETRY_HEADER + MAX_TRACKS * 4;
+
+export const CMD_RING_CAPACITY = 256;
+export const CMD_STRIDE_WORDS = 12;
+const HEADER_WORDS = 2; // [writeIdx, readIdx]
+
+export const enum CmdKind {
+  SetPlaying = 1,
+  Seek = 2,
+  SetBpm = 3,
+  SetLoop = 4,
+  SetMetronome = 5,
+  SetMasterGainDb = 6,
+  SetTrackActive = 7,
+  SetTrackGainDb = 8,
+  SetTrackPan = 9,
+  SetTrackMute = 10,
+  SetTrackSolo = 11,
+  UpsertClip = 12,
+  RemoveClip = 13,
+}
+
+export function createCommandRingBuffer(): SharedArrayBuffer {
+  const totalWords = HEADER_WORDS + CMD_RING_CAPACITY * CMD_STRIDE_WORDS;
+  return new SharedArrayBuffer(totalWords * 4);
+}
+
+export function createTelemetryBuffer(): SharedArrayBuffer {
+  return new SharedArrayBuffer(TELEMETRY_LEN * 4);
+}
+
+export function splitU64(value: number): [number, number] {
+  const clamped = Math.max(0, Math.floor(value));
+  const lo = clamped >>> 0;
+  const hi = Math.floor(clamped / 0x1_0000_0000) >>> 0;
+  return [lo, hi];
+}
+
+export function readTelemetryPlayhead(view: Float32Array): number {
+  const lo = view[0] ?? 0;
+  const hi = view[1] ?? 0;
+  return lo + hi * 16_777_216;
+}
+
+export function readTelemetryPlaying(view: Float32Array): boolean {
+  return (view[2] ?? 0) > 0.5;
+}
+
+/** Main-thread lock-free SPSC producer for AudioWorklet commands. */
+export class CommandRingWriter {
+  private readonly header: Int32Array;
+  private readonly u32: Uint32Array;
+  private readonly f32: Float32Array;
+
+  constructor(sab: SharedArrayBuffer) {
+    this.header = new Int32Array(sab, 0, HEADER_WORDS);
+    this.u32 = new Uint32Array(sab);
+    this.f32 = new Float32Array(sab);
+  }
+
+  private push(writeSlot: (base: number, u32: Uint32Array, f32: Float32Array) => void): boolean {
+    const writeIdx = Atomics.load(this.header, 0);
+    const readIdx = Atomics.load(this.header, 1);
+    const nextWrite = (writeIdx + 1) % CMD_RING_CAPACITY;
+    if (nextWrite === readIdx) {
+      return false; // Ring full
+    }
+    const base = HEADER_WORDS + writeIdx * CMD_STRIDE_WORDS;
+    writeSlot(base, this.u32, this.f32);
+    Atomics.store(this.header, 0, nextWrite);
+    return true;
+  }
+
+  setPlaying(playing: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetPlaying;
+      u[b + 1] = playing ? 1 : 0;
+    });
+  }
+
+  seek(samplePos: number): void {
+    const [lo, hi] = splitU64(samplePos);
+    this.push((b, u) => {
+      u[b] = CmdKind.Seek;
+      u[b + 1] = lo;
+      u[b + 2] = hi;
+    });
+  }
+
+  setBpm(bpm: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetBpm;
+      f[b + 1] = bpm;
+    });
+  }
+
+  setLoop(enabled: boolean, startSample: number, endSample: number): void {
+    const [sLo, sHi] = splitU64(startSample);
+    const [eLo, eHi] = splitU64(endSample);
+    this.push((b, u) => {
+      u[b] = CmdKind.SetLoop;
+      u[b + 1] = enabled ? 1 : 0;
+      u[b + 2] = sLo;
+      u[b + 3] = sHi;
+      u[b + 4] = eLo;
+      u[b + 5] = eHi;
+    });
+  }
+
+  setMetronome(enabled: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetMetronome;
+      u[b + 1] = enabled ? 1 : 0;
+    });
+  }
+
+  setMasterGainDb(db: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetMasterGainDb;
+      f[b + 1] = db;
+    });
+  }
+
+  setTrackActive(trackId: number, active: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetTrackActive;
+      u[b + 1] = trackId >>> 0;
+      u[b + 2] = active ? 1 : 0;
+    });
+  }
+
+  setTrackGainDb(trackId: number, db: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetTrackGainDb;
+      u[b + 1] = trackId >>> 0;
+      f[b + 2] = db;
+    });
+  }
+
+  setTrackPan(trackId: number, pan: number): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetTrackPan;
+      u[b + 1] = trackId >>> 0;
+      f[b + 2] = pan;
+    });
+  }
+
+  setTrackMute(trackId: number, muted: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetTrackMute;
+      u[b + 1] = trackId >>> 0;
+      u[b + 2] = muted ? 1 : 0;
+    });
+  }
+
+  setTrackSolo(trackId: number, solo: boolean): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.SetTrackSolo;
+      u[b + 1] = trackId >>> 0;
+      u[b + 2] = solo ? 1 : 0;
+    });
+  }
+
+  upsertClip(
+    trackId: number,
+    clipId: number,
+    assetId: number,
+    startSample: number,
+    offsetSample: number,
+    lengthSamples: number,
+    gainDb: number,
+  ): void {
+    const [stLo, stHi] = splitU64(startSample);
+    const [ofLo, ofHi] = splitU64(offsetSample);
+    const [lnLo, lnHi] = splitU64(lengthSamples);
+    this.push((b, u, f) => {
+      u[b] = CmdKind.UpsertClip;
+      u[b + 1] = trackId >>> 0;
+      u[b + 2] = clipId >>> 0;
+      u[b + 3] = assetId >>> 0;
+      u[b + 4] = stLo;
+      u[b + 5] = stHi;
+      u[b + 6] = ofLo;
+      u[b + 7] = ofHi;
+      u[b + 8] = lnLo;
+      u[b + 9] = lnHi;
+      f[b + 10] = gainDb;
+    });
+  }
+
+  removeClip(trackId: number, clipId: number): void {
+    this.push((b, u) => {
+      u[b] = CmdKind.RemoveClip;
+      u[b + 1] = trackId >>> 0;
+      u[b + 2] = clipId >>> 0;
+    });
+  }
+}
+
+/** AudioWorklet-side lock-free SPSC consumer. Zero allocations per drain. */
+export class CommandRingReader {
+  private readonly header: Int32Array;
+  readonly u32: Uint32Array;
+  readonly f32: Float32Array;
+
+  constructor(sab: SharedArrayBuffer) {
+    this.header = new Int32Array(sab, 0, HEADER_WORDS);
+    this.u32 = new Uint32Array(sab);
+    this.f32 = new Float32Array(sab);
+  }
+
+  drain(dispatch: (kind: number, base: number, u32: Uint32Array, f32: Float32Array) => void): void {
+    let readIdx = Atomics.load(this.header, 1);
+    const writeIdx = Atomics.load(this.header, 0);
+    while (readIdx !== writeIdx) {
+      const base = HEADER_WORDS + readIdx * CMD_STRIDE_WORDS;
+      const kind = this.u32[base] ?? 0;
+      dispatch(kind, base, this.u32, this.f32);
+      readIdx = (readIdx + 1) % CMD_RING_CAPACITY;
+      Atomics.store(this.header, 1, readIdx);
+    }
+  }
+}
