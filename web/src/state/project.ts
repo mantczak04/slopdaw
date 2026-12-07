@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { createStore, type SetStoreFunction } from "solid-js/store";
 import { AudioEngineClient, type DecodedAsset } from "../audio/AudioEngineClient";
 import { MAX_TRACKS } from "../audio/sab";
 
@@ -6,7 +7,7 @@ export interface ClipState {
   readonly id: number;
   readonly assetId: number;
   readonly name: string;
-  readonly startSample: number;
+  startSample: number;
   readonly offsetSample: number;
   readonly lengthSamples: number;
   readonly gainDb: number;
@@ -14,13 +15,13 @@ export interface ClipState {
 
 export interface TrackState {
   readonly id: number;
-  readonly name: string;
+  name: string;
   readonly color: string;
-  readonly gainDb: number;
-  readonly pan: number;
-  readonly muted: boolean;
-  readonly solo: boolean;
-  readonly clips: readonly ClipState[];
+  gainDb: number;
+  pan: number;
+  muted: boolean;
+  solo: boolean;
+  clips: ClipState[];
 }
 
 const TRACK_COLORS = [
@@ -40,8 +41,8 @@ export class ProjectController {
 
   private nextClipId = 1;
 
-  readonly tracks: () => readonly TrackState[];
-  private readonly setTracks: (v: readonly TrackState[] | ((prev: readonly TrackState[]) => readonly TrackState[])) => void;
+  readonly tracks: readonly TrackState[];
+  private readonly setTracks: SetStoreFunction<TrackState[]>;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -67,7 +68,7 @@ export class ProjectController {
   readonly setStatusText: (v: string) => void;
 
   constructor() {
-    const [tracks, setTracks] = createSignal<readonly TrackState[]>([
+    const [tracks, setTracks] = createStore<TrackState[]>([
       { id: 0, name: "Beat", color: TRACK_COLORS[0]!, gainDb: 0, pan: 0, muted: false, solo: false, clips: [] },
       { id: 1, name: "Lead Vocal", color: TRACK_COLORS[1]!, gainDb: 0, pan: 0, muted: false, solo: false, clips: [] },
     ]);
@@ -122,7 +123,7 @@ export class ProjectController {
     c.setLoop(this.loopEnabled(), this.loopStartSample(), this.loopEndSample());
     c.setMetronome(this.metronome());
     c.setMasterGainDb(this.masterGainDb());
-    for (const t of this.tracks()) {
+    for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
       c.setTrackGainDb(t.id, t.gainDb);
       c.setTrackPan(t.id, t.pan);
@@ -185,7 +186,7 @@ export class ProjectController {
   }
 
   addTrack(name?: string): number | null {
-    const used = new Set(this.tracks().map((t) => t.id));
+    const used = new Set(this.tracks.map((t) => t.id));
     let id = -1;
     for (let i = 0; i < MAX_TRACKS; i++) {
       if (!used.has(i)) {
@@ -204,7 +205,7 @@ export class ProjectController {
       solo: false,
       clips: [],
     };
-    this.setTracks((prev) => [...prev, track]);
+    this.setTracks(this.tracks.length, track);
     this.audio.commands.setTrackActive(id, true);
     this.audio.commands.setTrackGainDb(id, 0);
     this.audio.commands.setTrackPan(id, 0);
@@ -217,62 +218,49 @@ export class ProjectController {
   }
 
   renameTrack(trackId: number, name: string): void {
-    this.setTracks((prev) => prev.map((t) => (t.id === trackId ? { ...t, name } : t)));
+    this.setTracks((t) => t.id === trackId, "name", name);
   }
 
   setTrackGainDb(trackId: number, db: number): void {
-    this.setTracks((prev) => prev.map((t) => (t.id === trackId ? { ...t, gainDb: db } : t)));
+    this.setTracks((t) => t.id === trackId, "gainDb", db);
     this.audio.commands.setTrackGainDb(trackId, db);
   }
 
   setTrackPan(trackId: number, pan: number): void {
-    this.setTracks((prev) => prev.map((t) => (t.id === trackId ? { ...t, pan } : t)));
+    this.setTracks((t) => t.id === trackId, "pan", pan);
     this.audio.commands.setTrackPan(trackId, pan);
   }
 
   toggleTrackMute(trackId: number): void {
-    let next = false;
-    this.setTracks((prev) =>
-      prev.map((t) => {
-        if (t.id !== trackId) return t;
-        next = !t.muted;
-        return { ...t, muted: next };
-      }),
-    );
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const next = !track.muted;
+    this.setTracks((t) => t.id === trackId, "muted", next);
     this.audio.commands.setTrackMute(trackId, next);
   }
 
   toggleTrackSolo(trackId: number): void {
-    let next = false;
-    this.setTracks((prev) =>
-      prev.map((t) => {
-        if (t.id !== trackId) return t;
-        next = !t.solo;
-        return { ...t, solo: next };
-      }),
-    );
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const next = !track.solo;
+    this.setTracks((t) => t.id === trackId, "solo", next);
     this.audio.commands.setTrackSolo(trackId, next);
   }
 
   moveClip(trackId: number, clipId: number, newStartSample: number): void {
     const start = Math.max(0, Math.round(newStartSample));
-    let updated: ClipState | null = null;
-    this.setTracks((prev) =>
-      prev.map((t) => {
-        if (t.id !== trackId) return t;
-        return {
-          ...t,
-          clips: t.clips.map((c) => {
-            if (c.id !== clipId) return c;
-            updated = { ...c, startSample: start };
-            return updated;
-          }),
-        };
-      }),
-    );
-    if (updated) {
-      const c: ClipState = updated;
-      this.audio.commands.upsertClip(trackId, c.id, c.assetId, c.startSample, c.offsetSample, c.lengthSamples, c.gainDb);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "startSample", start);
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (clip) {
+      this.audio.commands.upsertClip(
+        trackId,
+        clip.id,
+        clip.assetId,
+        clip.startSample,
+        clip.offsetSample,
+        clip.lengthSamples,
+        clip.gainDb,
+      );
     }
   }
 
@@ -287,7 +275,7 @@ export class ProjectController {
         this.assets.set(asset.id, asset);
         let trackId = targetTrackId !== undefined && i === 0 ? targetTrackId : undefined;
         if (trackId === undefined) {
-          const emptyTrack = this.tracks().find((t) => t.clips.length === 0);
+          const emptyTrack = this.tracks.find((t) => t.clips.length === 0);
           trackId = emptyTrack ? emptyTrack.id : (this.addTrack(file.name.replace(/\.[^.]+$/, "")) ?? 0);
         }
         this.addClipToTrack(trackId, asset, startSample);
@@ -304,7 +292,7 @@ export class ProjectController {
     this.setStatusText("Synthesizing 4-bar demo beat...");
     const asset = await this.audio.createDemoBeat(this.bpm());
     this.assets.set(asset.id, asset);
-    const beatTrack = this.tracks()[0] ?? null;
+    const beatTrack = this.tracks[0] ?? null;
     const trackId = beatTrack ? beatTrack.id : (this.addTrack("Beat") ?? 0);
     this.addClipToTrack(trackId, asset, 0);
     this.setLoopRange(0, asset.lengthSamples);
@@ -321,9 +309,7 @@ export class ProjectController {
       lengthSamples: asset.lengthSamples,
       gainDb: 0,
     };
-    this.setTracks((prev) =>
-      prev.map((t) => (t.id === trackId ? { ...t, clips: [...t.clips, clip] } : t)),
-    );
+    this.setTracks((t) => t.id === trackId, "clips", (clips) => [...clips, clip]);
     this.audio.commands.upsertClip(
       trackId,
       clip.id,

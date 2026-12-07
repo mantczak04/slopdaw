@@ -45,7 +45,7 @@ export default function App() {
   let dragClip: { trackId: number; clip: ClipState; startMouseX: number; origStartSample: number } | null = null;
   let scrubbingRuler = false;
 
-  const hasAnyClips = createMemo(() => project.tracks().some((t) => t.clips.length > 0));
+  const hasAnyClips = createMemo(() => project.tracks.some((t) => t.clips.length > 0));
 
   const rulerTicks = createMemo(() => {
     const sr = project.audio.sampleRate;
@@ -126,7 +126,7 @@ export default function App() {
           loopStartSample: project.loopStartSample(),
           loopEndSample: project.loopEndSample(),
         },
-        project.tracks(),
+        project.tracks,
         (assetId) => project.assets.get(assetId)?.peaks,
       );
 
@@ -194,7 +194,7 @@ export default function App() {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
-    const track = project.tracks()[trackIdx];
+    const track = project.tracks[trackIdx];
     const sampleAtClick = scrollSamples() + x * samplesPerPixel();
 
     if (track) {
@@ -243,7 +243,7 @@ export default function App() {
       const x = Math.max(0, e.clientX - rect.left);
       const y = e.clientY - rect.top;
       const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
-      targetTrackId = project.tracks()[trackIdx]?.id;
+      targetTrackId = project.tracks[trackIdx]?.id;
       startSample = Math.max(0, Math.round(scrollSamples() + x * samplesPerPixel()));
     }
     void project.importFiles(files, targetTrackId, startSample);
@@ -359,10 +359,10 @@ export default function App() {
       <div class="workspace">
         <aside class="track-sidebar">
           <div class="sidebar-ruler-spacer">
-            <span>TRACKS ({project.tracks().length})</span>
+            <span>TRACKS ({project.tracks.length})</span>
             <span>VOL / PAN</span>
           </div>
-          <For each={project.tracks()}>
+          <For each={project.tracks}>
             {(track) => (
               <div class="track-header">
                 <div class="track-color-bar" style={{ background: track.color }} />
