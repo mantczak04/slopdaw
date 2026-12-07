@@ -71,6 +71,18 @@ Inside the `AudioWorklet` render callback (`process()`):
 - **Audio assets**: Stored raw in OPFS with a precomputed multi-resolution peak pyramid (min/max pairs at powers-of-two block sizes: 64, 256, 1024, 4096, 16384 samples) so WebGPU can draw any zoom level in O(viewport width) without scanning raw PCM.
 - **Graph updates**: Heavy mutations (adding tracks, loading audio buffers, reconfiguring plugin chains) prepare new state off the audio thread and swap atomically/cleanly at quantum boundaries.
 
+## Verification & Agentic Engineering Practices
+
+To keep iteration fast and avoid bloated test suites or silent audio bugs:
+
+- **Default to no unit tests**: Do not write tests for straightforward wiring, state getters/setters, or UI chrome. Add a test only when logic is subtle enough that you aren't 100% sure it is right, when locking down a non-obvious bug fix, or when proving a hard real-time invariant.
+- **Types eliminate whole test categories**: Use distinct newtypes (`Samples(u64)`, `Seconds(f64)`, `Db(f32)`, `LinearGain(f32)`) and strict compiler checks (`clippy`, `tsc --noEmit`) instead of runtime assertions or unit tests for unit/state mismatches.
+- **SIMD differential checks**: For every WASM SIMD128 kernel, keep one tiny test comparing SIMD output against a simple scalar reference across edge lengths (`0, 1, 3, 4, 7, 128, 131` samples) within `1e-5` — catches lane, tail, and alignment bugs in milliseconds.
+- **Zero-alloc audio proof**: Guard `process_block()` in a native Rust test with an allocation-counting/forbidding allocator so any accidental heap allocation in the real-time path fails immediately.
+- **Synthetic-signal sanity checks**: Because offline render uses the exact same DSP graph as real-time, verify tricky DSP chains headlessly in Rust using tiny synthetic inputs (impulse, sine, silence) to check for `NaN`/`Inf`, clipping, DC offset, or denormal CPU spikes without launching a browser.
+- **Benchmark before keeping optimizations**: Time hot loops over realistic workloads (e.g., 10,000 blocks of 128 samples in release mode) before and after; revert complexity that doesn't measurably win.
+- **Keep the repo lean**: Delete dead code, unused flags, and obsolete tests immediately so agent context stays small and fast.
+
 ## Planned Repository Layout
 
 ```

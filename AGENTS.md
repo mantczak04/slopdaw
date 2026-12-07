@@ -18,7 +18,7 @@ Read these before making changes:
 
 Specification and architecture are defined; code is not scaffolded yet.
 
-Next milestone (**M0**): scaffold the Rust + Web workspace, `scripts/check.sh`, CI on `main`, and the Claude Code `Stop` hook in `.claude/settings.json`, then update the Commands section below.
+Next milestone (**M0**): scaffold the Rust + Web workspace, `scripts/check.sh`, and CI on `main`, then update the Commands section below.
 
 ## Stack
 
@@ -48,9 +48,11 @@ None yet. Once `scripts/check.sh` exists, run it after every change; work is not
 
 - **Scope discipline**: Build only what is in [docs/spec.md](docs/spec.md). No MIDI, no virtual instruments, no third-party plugin hosting, no backend/cloud, no speculative abstractions.
 - **Real-time audio invariants**: Inside the `AudioWorklet` render path: zero heap allocations, zero locks, zero GC, zero `postMessage` per quantum. Use preallocated linear memory, lock-free ring buffers, and WASM SIMD128 where hot.
-- **Small steps**: Make it work first, verify it, then optimize with measurements.
+- **Small steps & measure first**: Make it work first, verify it, then optimize with benchmarks — keep an optimization/SIMD kernel only if it measurably wins.
+- **Compiler over tests**: Encode invariants in types (`Samples(u64)`, `Db(f32)`, `LinearGain(f32)`, exhaustive `match`, strict TS, `clippy`) so invalid states don't compile.
+- **Minimal, fast tests only**: Default to **no unit tests** for obvious glue, UI wiring, or straightforward code. Write a test *only* when the logic is tricky and you aren't 100% sure (e.g., DSP filter stability, SIMD vs scalar equivalence, ring-buffer wraparound, sample-accurate loop/crossfade math, zero-alloc audio proof, or a subtle bug reproducer). The entire automated test suite must stay fast (a few seconds total). Delete obsolete or redundant tests.
+- **No dead code**: Never leave unused code, `#[allow(dead_code)]`, commented-out fallbacks, or speculative abstractions. Keep the codebase small and flat.
 - **Verification**: Run `scripts/check.sh` and verify audible/visible changes in a real browser. If something could not be verified, state it plainly.
-- **Tests**: Test DSP correctness, audible/visible user workflows, and performance budgets (CPU, latency, memory, bundle size). Do not write tests that merely mirror implementation or chase coverage.
 - **Dependencies**: Pin exact versions, prefer minimal dependencies, and ensure licenses are compatible with [LICENSE](LICENSE).
 - **Language**: Code, comments, docs, and commit messages in English.
 - **Decisions**: Record non-obvious technical/product decisions in `docs/decisions/NNNN-short-title.md` (date, context, decision, alternatives, consequences).
