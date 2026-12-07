@@ -109,7 +109,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (dx_css < 0.75) {
       let is_major = (i == 4u || i == 8u || i == 12u);
       let line_col = select(vec3<f32>(0.11, 0.13, 0.18), vec3<f32>(0.17, 0.21, 0.28), is_major);
-      let alpha = smoothstep(0.75, 0.0, dx_css) * select(0.55, 0.85, is_major);
+      let alpha = (1.0 - smoothstep(0.0, 0.75, dx_css)) * select(0.55, 0.85, is_major);
       col = mix(col, line_col, alpha);
     }
   }
@@ -121,7 +121,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
   if (dy_css < 0.8) {
     let is_zero = abs(nearest_db) < 0.1;
     let line_col = select(vec3<f32>(0.11, 0.13, 0.18), vec3<f32>(0.24, 0.29, 0.38), is_zero);
-    let alpha = smoothstep(0.8, 0.0, dy_css) * select(0.55, 0.9, is_zero);
+    let alpha = (1.0 - smoothstep(0.0, 0.8, dy_css)) * select(0.55, 0.9, is_zero);
     col = mix(col, line_col, alpha);
   }
 
@@ -134,7 +134,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       col = mix(col, vec3<f32>(0.36, 0.45, 0.62), fill_a);
     }
     let d_pre = spec_dist_css(0u, frag_pos.xy, ux, inv_w);
-    let edge_pre = smoothstep(1.3, 0.2, d_pre) * 0.42;
+    let edge_pre = (1.0 - smoothstep(0.2, 1.3, d_pre)) * 0.42;
     col = mix(col, vec3<f32>(0.50, 0.60, 0.78), edge_pre);
   }
 
@@ -147,7 +147,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       col = mix(col, vec3<f32>(0.22, 0.72, 0.96), fill_a);
     }
     let d_post = spec_dist_css(128u, frag_pos.xy, ux, inv_w);
-    let edge_post = smoothstep(1.5, 0.25, d_post) * 0.75;
+    let edge_post = (1.0 - smoothstep(0.25, 1.5, d_post)) * 0.75;
     col = mix(col, vec3<f32>(0.68, 0.91, 1.0), edge_post);
   }
 
@@ -166,7 +166,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
       col = mix(col, u.sel_color.rgb, fill_a);
     }
     let d_sel = curve_dist_css(768u, frag_pos.xy, ux, inv_w);
-    let edge_sel = smoothstep(1.4, 0.2, d_sel) * 0.68 * u.sel_color.a;
+    let edge_sel = (1.0 - smoothstep(0.2, 1.4, d_sel)) * 0.68 * u.sel_color.a;
     col = mix(col, u.sel_color.rgb, edge_sel);
   }
 
@@ -190,7 +190,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let glow = exp(-d_tot * 0.34) * 0.42;
     col = col + curve_col * glow;
   }
-  let line_mask = smoothstep(1.9, 0.65, d_tot);
+  let line_mask = 1.0 - smoothstep(0.65, 1.9, d_tot);
   col = mix(col, core_col, line_mask);
 
   return vec4<f32>(col, 1.0);

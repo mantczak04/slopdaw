@@ -14,6 +14,9 @@ export function getSharedGpuDevice(): Promise<GPUDevice | null> {
         return null;
       }
       const device = await adapter.requestDevice();
+      device.addEventListener("uncapturederror", (ev) => {
+        console.error("WebGPU uncaptured error:", ev.error.message);
+      });
       void device.lost.then(() => {
         cachedDevicePromise = null;
       });
