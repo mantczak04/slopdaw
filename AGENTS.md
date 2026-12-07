@@ -16,7 +16,7 @@ Read these before making changes:
 
 ## Status
 
-**M0** workspace, `scripts/check.sh`, and CI are live. Next milestone (**M1**): playable v0.1 MVP (Rust/WASM `AudioWorklet` engine, audio import, multi-track playback/mixer, WebGPU waveform timeline).
+**M0** (workspace, `scripts/check.sh`, CI) and **M1 / v0.1 MVP** (Rust/WASM SIMD128 `AudioWorklet` engine, SAB ring buffers, audio import + demo beat, multi-track volume/pan/mute/solo, WebGPU waveform timeline + playhead + meters) are implemented. Next milestone (**M2**): raw mic recording, latency compensation, clip trim/split/fade, undo/redo, OPFS autosave.
 
 ## Stack
 

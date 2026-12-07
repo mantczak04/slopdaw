@@ -1,8 +1,499 @@
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { readTelemetryPlayhead, readTelemetryPlaying, TELEMETRY_HEADER } from "./audio/sab";
+import { TimelineRenderer, TRACK_HEIGHT_PX } from "./render/TimelineRenderer";
+import { ProjectController, type ClipState } from "./state/project";
+import "./ui/styles.css";
+
+function formatDb(db: number): string {
+  if (db <= -59.5) return "-inf";
+  return `${db >= 0 ? "+" : ""}${db.toFixed(1)}`;
+}
+
+function formatPan(pan: number): string {
+  if (Math.abs(pan) < 0.02) return "C";
+  const pct = Math.round(Math.abs(pan) * 100);
+  return pan < 0 ? `L${pct}` : `R${pct}`;
+}
+
+function formatTimeBarBeat(sample: number, sr: number, bpm: number): string {
+  const sec = sample / sr;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec - mins * 60;
+  const beats = (sec * bpm) / 60;
+  const bar = Math.floor(beats / 4) + 1;
+  const beat = Math.floor(beats % 4) + 1;
+  return `${String(mins).padStart(2, "0")}:${remSec.toFixed(2).padStart(5, "0")} | ${bar}.${beat}`;
+}
+
 export default function App() {
+  const project = new ProjectController();
+
+  const [scrollSamples, setScrollSamples] = createSignal(0);
+  const [samplesPerPixel, setSamplesPerPixel] = createSignal(600);
+  const [rendererBackend, setRendererBackend] = createSignal<string>("Init...");
+  const [draggingFiles, setDraggingFiles] = createSignal(false);
+  const [rulerWidth, setRulerWidth] = createSignal(900);
+
+  let canvasEl: HTMLCanvasElement | undefined;
+  let fileInputEl: HTMLInputElement | undefined;
+  let timeReadoutEl: HTMLDivElement | undefined;
+  let masterMeterL: HTMLDivElement | undefined;
+  let masterMeterR: HTMLDivElement | undefined;
+  const trackMeterL = new Map<number, HTMLDivElement>();
+  const trackMeterR = new Map<number, HTMLDivElement>();
+
+  let dragClip: { trackId: number; clip: ClipState; startMouseX: number; origStartSample: number } | null = null;
+  let scrubbingRuler = false;
+
+  const hasAnyClips = createMemo(() => project.tracks().some((t) => t.clips.length > 0));
+
+  const rulerTicks = createMemo(() => {
+    const sr = project.audio.sampleRate;
+    const bpm = project.bpm();
+    const spp = samplesPerPixel();
+    const scroll = scrollSamples();
+    const width = rulerWidth();
+    const samplesPerBar = ((sr * 60) / bpm) * 4;
+    const firstBar = Math.max(0, Math.floor(scroll / samplesPerBar));
+    const lastBar = Math.ceil((scroll + width * spp) / samplesPerBar);
+    const barPx = samplesPerBar / spp;
+    const step = barPx < 44 ? Math.ceil(44 / Math.max(1, barPx)) : 1;
+
+    const ticks: { bar: number; leftPx: number }[] = [];
+    for (let bar = firstBar; bar <= lastBar; bar++) {
+      if (bar % step !== 0) continue;
+      const leftPx = (bar * samplesPerBar - scroll) / spp;
+      if (leftPx >= -40 && leftPx <= width + 40) {
+        ticks.push({ bar: bar + 1, leftPx });
+      }
+    }
+    return ticks;
+  });
+
+  onMount(() => {
+    if (!canvasEl) return;
+    const renderer = new TimelineRenderer(canvasEl);
+    let rafId = 0;
+    let alive = true;
+
+    void renderer.init().then((backend) => {
+      if (alive) setRendererBackend(backend);
+    });
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) setRulerWidth(entry.contentRect.width);
+    });
+    resizeObserver.observe(canvasEl);
+
+    const frame = () => {
+      if (!alive) return;
+      const tel = project.audio.telemetry;
+      const playhead = readTelemetryPlayhead(tel);
+      const isPlaying = readTelemetryPlaying(tel);
+
+      // Update playhead readout & meters directly on DOM nodes (zero SolidJS reactivity in rAF)
+      if (timeReadoutEl) {
+        timeReadoutEl.textContent = formatTimeBarBeat(playhead, project.audio.sampleRate, project.bpm());
+      }
+      if (masterMeterL) {
+        const v = Math.min(1, tel[3] ?? 0);
+        masterMeterL.style.transform = `scaleX(${v})`;
+      }
+      if (masterMeterR) {
+        const v = Math.min(1, tel[4] ?? 0);
+        masterMeterR.style.transform = `scaleX(${v})`;
+      }
+      for (const [trackId, elL] of trackMeterL) {
+        const base = TELEMETRY_HEADER + trackId * 4;
+        elL.style.transform = `scaleX(${Math.min(1, tel[base] ?? 0)})`;
+        const elR = trackMeterR.get(trackId);
+        if (elR) elR.style.transform = `scaleX(${Math.min(1, tel[base + 1] ?? 0)})`;
+      }
+      if (isPlaying !== project.playing()) {
+        // Keep UI button synced if engine state changed
+        project.setPlayingUi(isPlaying);
+      }
+
+      renderer.render(
+        {
+          scrollSamples: scrollSamples(),
+          samplesPerPixel: samplesPerPixel(),
+          sampleRate: project.audio.sampleRate,
+          bpm: project.bpm(),
+          playheadSample: playhead,
+          loopEnabled: project.loopEnabled(),
+          loopStartSample: project.loopStartSample(),
+          loopEndSample: project.loopEndSample(),
+        },
+        project.tracks(),
+        (assetId) => project.assets.get(assetId)?.peaks,
+      );
+
+      rafId = requestAnimationFrame(frame);
+    };
+    rafId = requestAnimationFrame(frame);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        void project.togglePlay();
+      } else if (e.code === "Enter" || e.code === "Home") {
+        e.preventDefault();
+        void project.stopAndReturnToZero();
+      } else if (e.key === "l" || e.key === "L") {
+        project.toggleLoop();
+      } else if (e.key === "c" || e.key === "C") {
+        project.toggleMetronome();
+      }
+    };
+
+    const onWindowMouseMove = (e: MouseEvent) => {
+      if (scrubbingRuler && canvasEl) {
+        const rect = canvasEl.getBoundingClientRect();
+        const x = Math.max(0, e.clientX - rect.left);
+        void project.seek(scrollSamples() + x * samplesPerPixel());
+      } else if (dragClip) {
+        const dx = e.clientX - dragClip.startMouseX;
+        const deltaSamples = dx * samplesPerPixel();
+        project.moveClip(dragClip.trackId, dragClip.clip.id, dragClip.origStartSample + deltaSamples);
+      }
+    };
+
+    const onWindowMouseUp = () => {
+      scrubbingRuler = false;
+      dragClip = null;
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousemove", onWindowMouseMove);
+    window.addEventListener("mouseup", onWindowMouseUp);
+
+    onCleanup(() => {
+      alive = false;
+      cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+    });
+  });
+
+  const handleRulerMouseDown = (e: MouseEvent) => {
+    if (!canvasEl) return;
+    scrubbingRuler = true;
+    const rect = canvasEl.getBoundingClientRect();
+    const x = Math.max(0, e.clientX - rect.left);
+    void project.seek(scrollSamples() + x * samplesPerPixel());
+  };
+
+  const handleCanvasMouseDown = (e: MouseEvent) => {
+    if (!canvasEl) return;
+    const rect = canvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
+    const track = project.tracks()[trackIdx];
+    const sampleAtClick = scrollSamples() + x * samplesPerPixel();
+
+    if (track) {
+      for (const clip of track.clips) {
+        if (sampleAtClick >= clip.startSample && sampleAtClick <= clip.startSample + clip.lengthSamples) {
+          dragClip = {
+            trackId: track.id,
+            clip,
+            startMouseX: e.clientX,
+            origStartSample: clip.startSample,
+          };
+          return;
+        }
+      }
+    }
+    void project.seek(sampleAtClick);
+  };
+
+  const handleTimelineWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      const factor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
+      const rect = canvasEl?.getBoundingClientRect();
+      const cursorX = rect ? Math.max(0, e.clientX - rect.left) : 0;
+      const prevSpp = samplesPerPixel();
+      const nextSpp = Math.max(16, Math.min(20_000, prevSpp * factor));
+      const anchorSample = scrollSamples() + cursorX * prevSpp;
+      setSamplesPerPixel(nextSpp);
+      setScrollSamples(Math.max(0, anchorSample - cursorX * nextSpp));
+    } else {
+      const deltaPx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      setScrollSamples((s) => Math.max(0, s + deltaPx * samplesPerPixel()));
+    }
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDraggingFiles(false);
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+
+    let targetTrackId: number | undefined;
+    let startSample = 0;
+    if (canvasEl) {
+      const rect = canvasEl.getBoundingClientRect();
+      const x = Math.max(0, e.clientX - rect.left);
+      const y = e.clientY - rect.top;
+      const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
+      targetTrackId = project.tracks()[trackIdx]?.id;
+      startSample = Math.max(0, Math.round(scrollSamples() + x * samplesPerPixel()));
+    }
+    void project.importFiles(files, targetTrackId, startSample);
+  };
+
   return (
-    <main style={{ padding: "24px", "font-family": "system-ui, sans-serif", background: "#111317", color: "#e6e9ef", "min-height": "100vh" }}>
-      <h1>slopdaw</h1>
-      <p>crossOriginIsolated: {String(window.crossOriginIsolated)}</p>
-    </main>
+    <div class="daw-shell">
+      <header class="transport-bar">
+        <div class="brand">
+          <span>SLOPDAW</span>
+          <span class="brand-ver">v0.1</span>
+        </div>
+
+        <div class="btn-group">
+          <button class="btn" title="Stop & Return to Zero (Enter)" onClick={() => void project.stopAndReturnToZero()}>
+            |&lt;
+          </button>
+          <button
+            class={`btn ${project.playing() ? "playing" : ""}`}
+            title="Play / Pause (Space)"
+            onClick={() => void project.togglePlay()}
+          >
+            {project.playing() ? "Pause" : "Play"}
+          </button>
+          <button
+            class={`btn ${project.loopEnabled() ? "active" : ""}`}
+            title="Toggle Loop (L)"
+            onClick={() => project.toggleLoop()}
+          >
+            Loop
+          </button>
+          <button
+            class={`btn ${project.metronome() ? "active" : ""}`}
+            title="Toggle Metronome (C)"
+            onClick={() => project.toggleMetronome()}
+          >
+            Click
+          </button>
+        </div>
+
+        <div class="time-readout" ref={timeReadoutEl}>
+          00:00.00 | 1.1
+        </div>
+
+        <div class="bpm-box">
+          <label for="bpm-input">BPM</label>
+          <input
+            id="bpm-input"
+            class="bpm-input"
+            type="number"
+            min="20"
+            max="300"
+            step="1"
+            value={project.bpm()}
+            onInput={(e) => {
+              const val = Number.parseFloat(e.currentTarget.value);
+              if (Number.isFinite(val)) project.setBpm(val);
+            }}
+          />
+        </div>
+
+        <div class="btn-group">
+          <button class="btn primary" onClick={() => void project.loadDemoBeat()}>
+            Demo Beat
+          </button>
+          <button class="btn" onClick={() => fileInputEl?.click()}>
+            Import Audio
+          </button>
+          <button class="btn" onClick={() => project.addTrack()}>
+            + Track
+          </button>
+          <input
+            ref={fileInputEl}
+            type="file"
+            accept="audio/*"
+            multiple
+            style={{ display: "none" }}
+            onChange={(e) => {
+              if (e.currentTarget.files && e.currentTarget.files.length > 0) {
+                void project.importFiles(e.currentTarget.files);
+                e.currentTarget.value = "";
+              }
+            }}
+          />
+        </div>
+
+        <div class="spacer" />
+
+        <div class="master-strip">
+          <span class="master-label">MASTER</span>
+          <input
+            class="slider-md"
+            type="range"
+            min="-60"
+            max="6"
+            step="0.5"
+            value={project.masterGainDb()}
+            onInput={(e) => project.setMasterGainDb(Number.parseFloat(e.currentTarget.value))}
+            onDblClick={() => project.setMasterGainDb(0)}
+          />
+          <span class="control-val">{formatDb(project.masterGainDb())}</span>
+          <div class="meter-stack">
+            <div class="meter-track">
+              <div class="meter-fill" ref={masterMeterL} />
+            </div>
+            <div class="meter-track">
+              <div class="meter-fill" ref={masterMeterR} />
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="track-sidebar">
+          <div class="sidebar-ruler-spacer">
+            <span>TRACKS ({project.tracks().length})</span>
+            <span>VOL / PAN</span>
+          </div>
+          <For each={project.tracks()}>
+            {(track) => (
+              <div class="track-header">
+                <div class="track-color-bar" style={{ background: track.color }} />
+                <div class="track-top-row">
+                  <input
+                    class="track-name-input"
+                    value={track.name}
+                    onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
+                  />
+                  <button
+                    class={`mini-btn ${track.muted ? "mute-on" : ""}`}
+                    title="Mute"
+                    onClick={() => project.toggleTrackMute(track.id)}
+                  >
+                    M
+                  </button>
+                  <button
+                    class={`mini-btn ${track.solo ? "solo-on" : ""}`}
+                    title="Solo"
+                    onClick={() => project.toggleTrackSolo(track.id)}
+                  >
+                    S
+                  </button>
+                  <button class="mini-btn" title="Remove Track" onClick={() => project.removeTrack(track.id)}>
+                    x
+                  </button>
+                </div>
+
+                <div class="track-controls-row">
+                  <div class="control-pair">
+                    <input
+                      class="slider-sm"
+                      type="range"
+                      min="-60"
+                      max="6"
+                      step="0.5"
+                      value={track.gainDb}
+                      onInput={(e) => project.setTrackGainDb(track.id, Number.parseFloat(e.currentTarget.value))}
+                      onDblClick={() => project.setTrackGainDb(track.id, 0)}
+                    />
+                    <span class="control-val">{formatDb(track.gainDb)}</span>
+                  </div>
+                  <div class="control-pair">
+                    <input
+                      class="slider-sm"
+                      type="range"
+                      min="-1"
+                      max="1"
+                      step="0.02"
+                      value={track.pan}
+                      onInput={(e) => project.setTrackPan(track.id, Number.parseFloat(e.currentTarget.value))}
+                      onDblClick={() => project.setTrackPan(track.id, 0)}
+                    />
+                    <span class="control-val">{formatPan(track.pan)}</span>
+                  </div>
+                </div>
+
+                <div class="meter-stack" style={{ width: "100%" }}>
+                  <div class="meter-track">
+                    <div
+                      class="meter-fill"
+                      ref={(el) => {
+                        trackMeterL.set(track.id, el);
+                        onCleanup(() => trackMeterL.delete(track.id));
+                      }}
+                    />
+                  </div>
+                  <div class="meter-track">
+                    <div
+                      class="meter-fill"
+                      ref={(el) => {
+                        trackMeterR.set(track.id, el);
+                        onCleanup(() => trackMeterR.delete(track.id));
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </For>
+        </aside>
+
+        <section
+          class="timeline-pane"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDraggingFiles(true);
+          }}
+          onDragLeave={() => setDraggingFiles(false)}
+          onDrop={handleDrop}
+        >
+          <div class="timeline-ruler" onMouseDown={handleRulerMouseDown}>
+            <For each={rulerTicks()}>
+              {(tick) => (
+                <div class="ruler-tick" style={{ left: `${tick.leftPx}px` }}>
+                  {tick.bar}
+                </div>
+              )}
+            </For>
+          </div>
+
+          <div class="timeline-canvas-wrap">
+            <canvas
+              ref={canvasEl}
+              class="timeline-canvas"
+              onMouseDown={handleCanvasMouseDown}
+              onWheel={handleTimelineWheel}
+            />
+            <Show when={!hasAnyClips() || draggingFiles()}>
+              <div class={`drop-overlay ${draggingFiles() ? "dragging" : ""}`}>
+                <div class="drop-hint">
+                  <strong>{draggingFiles() ? "Drop audio file to import" : "Drop WAV / MP3 / FLAC / OGG here"}</strong>
+                  <br />
+                  <span>or click Demo Beat in the toolbar to test playback &amp; waveforms immediately</span>
+                </div>
+              </div>
+            </Show>
+          </div>
+        </section>
+      </div>
+
+      <footer class="status-bar">
+        <span class="badge ok">{rendererBackend()}</span>
+        <span class={`badge ${window.crossOriginIsolated ? "ok" : ""}`}>
+          SAB: {window.crossOriginIsolated ? "isolated" : "unavailable"}
+        </span>
+        <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
+        <span>{project.statusText()}</span>
+        <div class="spacer" />
+        <span>Space: Play · Enter: RTZ · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+      </footer>
+    </div>
   );
 }

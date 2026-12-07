@@ -1,0 +1,361 @@
+import { selectPeakLevel, type PeakPyramid } from "../audio/peaks";
+import type { TrackState } from "../state/project";
+
+export const TRACK_HEIGHT_PX = 96;
+
+export interface TimelineView {
+  scrollSamples: number;
+  samplesPerPixel: number;
+  sampleRate: number;
+  bpm: number;
+  playheadSample: number;
+  loopEnabled: boolean;
+  loopStartSample: number;
+  loopEndSample: number;
+}
+
+const WGSL_QUAD_SHADER = /* wgsl */ `
+struct Viewport {
+  width: f32,
+  height: f32,
+  _pad0: f32,
+  _pad1: f32,
+};
+
+struct Quad {
+  pos_size: vec4<f32>, // x, y, w, h in CSS pixels
+  color: vec4<f32>,    // r, g, b, a
+};
+
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var<storage, read> quads: array<Quad>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(1.0, 0.0),
+    vec2<f32>(0.0, 1.0),
+    vec2<f32>(1.0, 0.0),
+    vec2<f32>(1.0, 1.0),
+    vec2<f32>(0.0, 1.0),
+  );
+  let q = quads[iid];
+  let p = q.pos_size.xy + corners[vid] * q.pos_size.zw;
+  let ndc_x = (p.x / vp.width) * 2.0 - 1.0;
+  let ndc_y = 1.0 - (p.y / vp.height) * 2.0;
+
+  var out: VsOut;
+  out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+  out.color = q.color;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return in.color;
+}
+`;
+
+const MAX_QUADS = 65_536;
+const FLOATS_PER_QUAD = 8;
+
+function hexToRgba(hex: string, alpha: number): [number, number, number, number] {
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  const num = Number.parseInt(clean, 16);
+  if (Number.isNaN(num)) return [0.3, 0.7, 0.9, alpha];
+  return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255, alpha];
+}
+
+export class TimelineRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly quadData = new Float32Array(MAX_QUADS * FLOATS_PER_QUAD);
+  private quadCount = 0;
+
+  // WebGPU resources
+  private device: GPUDevice | null = null;
+  private gpuCtx: GPUCanvasContext | null = null;
+  private pipeline: GPURenderPipeline | null = null;
+  private uniformBuf: GPUBuffer | null = null;
+  private storageBuf: GPUBuffer | null = null;
+  private bindGroup: GPUBindGroup | null = null;
+  private readonly vpUniform = new Float32Array(4);
+
+  // Fallback Canvas2D context if WebGPU is unavailable on the host
+  private ctx2d: CanvasRenderingContext2D | null = null;
+
+  backend: "WebGPU" | "Canvas2D" = "WebGPU";
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+  }
+
+  async init(): Promise<"WebGPU" | "Canvas2D"> {
+    if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter) {
+          const device = await adapter.requestDevice();
+          const ctx = this.canvas.getContext("webgpu");
+          if (ctx) {
+            const format = navigator.gpu.getPreferredCanvasFormat();
+            ctx.configure({ device, format, alphaMode: "opaque" });
+
+            const module = device.createShaderModule({ code: WGSL_QUAD_SHADER });
+            const pipeline = device.createRenderPipeline({
+              layout: "auto",
+              vertex: { module, entryPoint: "vs_main" },
+              fragment: {
+                module,
+                entryPoint: "fs_main",
+                targets: [
+                  {
+                    format,
+                    blend: {
+                      color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+                      alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                    },
+                  },
+                ],
+              },
+              primitive: { topology: "triangle-list" },
+            });
+
+            const uniformBuf = device.createBuffer({
+              size: 16,
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+            const storageBuf = device.createBuffer({
+              size: this.quadData.byteLength,
+              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            const bindGroup = device.createBindGroup({
+              layout: pipeline.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uniformBuf } },
+                { binding: 1, resource: { buffer: storageBuf } },
+              ],
+            });
+
+            this.device = device;
+            this.gpuCtx = ctx;
+            this.pipeline = pipeline;
+            this.uniformBuf = uniformBuf;
+            this.storageBuf = storageBuf;
+            this.bindGroup = bindGroup;
+            this.backend = "WebGPU";
+            return "WebGPU";
+          }
+        }
+      } catch {
+        // Fall through to Canvas2D fallback.
+      }
+    }
+
+    this.ctx2d = this.canvas.getContext("2d");
+    this.backend = "Canvas2D";
+    return "Canvas2D";
+  }
+
+  private pushQuad(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number): void {
+    if (this.quadCount >= MAX_QUADS || w <= 0 || h <= 0) return;
+    const o = this.quadCount * FLOATS_PER_QUAD;
+    this.quadData[o] = x;
+    this.quadData[o + 1] = y;
+    this.quadData[o + 2] = w;
+    this.quadData[o + 3] = h;
+    this.quadData[o + 4] = r;
+    this.quadData[o + 5] = g;
+    this.quadData[o + 6] = b;
+    this.quadData[o + 7] = a;
+    this.quadCount++;
+  }
+
+  render(
+    view: TimelineView,
+    tracks: readonly TrackState[],
+    getPeaks: (assetId: number) => PeakPyramid | undefined,
+  ): void {
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = this.canvas.clientWidth;
+    const cssH = this.canvas.clientHeight;
+    if (cssW <= 0 || cssH <= 0) return;
+
+    const targetW = Math.floor(cssW * dpr);
+    const targetH = Math.floor(cssH * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+
+    this.quadCount = 0;
+
+    // 1. Track lane alternating backgrounds + dividers
+    for (let i = 0; i < tracks.length; i++) {
+      const y = i * TRACK_HEIGHT_PX;
+      if (y > cssH) break;
+      const shade = i % 2 === 0 ? 0.075 : 0.09;
+      this.pushQuad(0, y, cssW, TRACK_HEIGHT_PX, shade, shade + 0.008, shade + 0.018, 1.0);
+      this.pushQuad(0, y + TRACK_HEIGHT_PX - 1, cssW, 1, 0.16, 0.19, 0.24, 1.0);
+    }
+
+    // 2. Beat & bar grid lines
+    const samplesPerBeat = (view.sampleRate * 60) / view.bpm;
+    const firstBeat = Math.floor(view.scrollSamples / samplesPerBeat);
+    const visibleSamples = cssW * view.samplesPerPixel;
+    const lastBeat = Math.ceil((view.scrollSamples + visibleSamples) / samplesPerBeat);
+    const beatPx = samplesPerBeat / view.samplesPerPixel;
+    const beatStep = beatPx < 10 ? 4 : 1;
+
+    for (let b = Math.max(0, firstBeat); b <= lastBeat; b++) {
+      if (b % beatStep !== 0) continue;
+      const x = (b * samplesPerBeat - view.scrollSamples) / view.samplesPerPixel;
+      if (x < -1 || x > cssW + 1) continue;
+      const isBar = b % 4 === 0;
+      if (isBar) {
+        this.pushQuad(x, 0, 1, cssH, 0.24, 0.28, 0.36, 0.85);
+      } else {
+        this.pushQuad(x, 0, 1, cssH, 0.16, 0.19, 0.25, 0.55);
+      }
+    }
+
+    // 3. Loop region highlight
+    if (view.loopEnabled && view.loopEndSample > view.loopStartSample) {
+      const lx0 = (view.loopStartSample - view.scrollSamples) / view.samplesPerPixel;
+      const lx1 = (view.loopEndSample - view.scrollSamples) / view.samplesPerPixel;
+      const cx0 = Math.max(0, lx0);
+      const cx1 = Math.min(cssW, lx1);
+      if (cx1 > cx0) {
+        this.pushQuad(cx0, 0, cx1 - cx0, cssH, 0.22, 0.74, 0.97, 0.07);
+        this.pushQuad(cx0, 0, cx1 - cx0, 3, 0.22, 0.74, 0.97, 0.85);
+      }
+    }
+
+    // 4. Clips & multi-resolution waveforms
+    for (let tIdx = 0; tIdx < tracks.length; tIdx++) {
+      const track = tracks[tIdx]!;
+      const laneY = tIdx * TRACK_HEIGHT_PX;
+      if (laneY > cssH) break;
+      const [cr, cg, cb] = hexToRgba(track.color, 1.0);
+
+      for (const clip of track.clips) {
+        const x0 = (clip.startSample - view.scrollSamples) / view.samplesPerPixel;
+        const x1 = (clip.startSample + clip.lengthSamples - view.scrollSamples) / view.samplesPerPixel;
+        if (x1 < 0 || x0 > cssW) continue;
+
+        const visX0 = Math.max(0, x0);
+        const visX1 = Math.min(cssW, x1);
+        const clipY = laneY + 4;
+        const clipH = TRACK_HEIGHT_PX - 9;
+
+        // Clip body + colored top accent
+        this.pushQuad(visX0, clipY, visX1 - visX0, clipH, cr * 0.22, cg * 0.22, cb * 0.22, 0.9);
+        this.pushQuad(visX0, clipY, visX1 - visX0, 3, cr, cg, cb, 0.95);
+        // Subtle clip borders
+        this.pushQuad(visX0, clipY, 1, clipH, cr, cg, cb, 0.5);
+        this.pushQuad(visX1 - 1, clipY, 1, clipH, cr, cg, cb, 0.5);
+
+        // Waveform bars (1 quad per pixel)
+        const peaks = getPeaks(clip.assetId);
+        if (peaks) {
+          const level = selectPeakLevel(peaks, view.samplesPerPixel);
+          const data = level.data;
+          const bucketCount = data.length >>> 1;
+          const waveTop = clipY + 8;
+          const waveH = clipH - 12;
+          const midY = waveTop + waveH * 0.5;
+          const halfH = waveH * 0.46;
+
+          const pxStart = Math.floor(visX0);
+          const pxEnd = Math.ceil(visX1);
+          for (let px = pxStart; px < pxEnd; px++) {
+            const sampleAtPx = view.scrollSamples + px * view.samplesPerPixel;
+            const localSample = sampleAtPx - clip.startSample + clip.offsetSample;
+            if (localSample < 0 || localSample >= clip.lengthSamples) continue;
+
+            const b0 = Math.floor(localSample / level.blockSize);
+            const b1 = Math.max(b0 + 1, Math.ceil((localSample + view.samplesPerPixel) / level.blockSize));
+            let minV = 0;
+            let maxV = 0;
+            const clampedB0 = Math.max(0, Math.min(bucketCount - 1, b0));
+            const clampedB1 = Math.max(clampedB0 + 1, Math.min(bucketCount, b1));
+            for (let b = clampedB0; b < clampedB1; b++) {
+              const lo = data[b * 2] ?? 0;
+              const hi = data[b * 2 + 1] ?? 0;
+              if (lo < minV) minV = lo;
+              if (hi > maxV) maxV = hi;
+            }
+            const topY = midY - maxV * halfH;
+            const botY = midY - minV * halfH;
+            const barH = Math.max(1.2, botY - topY);
+            this.pushQuad(px, topY, 1, barH, cr, cg, cb, track.muted ? 0.32 : 0.88);
+          }
+        }
+      }
+    }
+
+    // 5. Playhead cursor
+    const playX = (view.playheadSample - view.scrollSamples) / view.samplesPerPixel;
+    if (playX >= -2 && playX <= cssW + 2) {
+      this.pushQuad(playX - 1, 0, 2, cssH, 0.98, 0.32, 0.32, 0.98);
+      this.pushQuad(playX - 5, 0, 10, 6, 0.98, 0.32, 0.32, 1.0);
+    }
+
+    if (this.device && this.gpuCtx && this.pipeline && this.uniformBuf && this.storageBuf && this.bindGroup) {
+      this.vpUniform[0] = cssW;
+      this.vpUniform[1] = cssH;
+      this.device.queue.writeBuffer(this.uniformBuf, 0, this.vpUniform);
+      if (this.quadCount > 0) {
+        this.device.queue.writeBuffer(
+          this.storageBuf,
+          0,
+          this.quadData.buffer,
+          0,
+          this.quadCount * FLOATS_PER_QUAD * 4,
+        );
+      }
+
+      const encoder = this.device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: this.gpuCtx.getCurrentTexture().createView(),
+            clearValue: { r: 0.055, g: 0.062, b: 0.078, a: 1.0 },
+            loadOp: "clear",
+            storeOp: "store",
+          },
+        ],
+      });
+      if (this.quadCount > 0) {
+        pass.setPipeline(this.pipeline);
+        pass.setBindGroup(0, this.bindGroup);
+        pass.draw(6, this.quadCount, 0, 0);
+      }
+      pass.end();
+      this.device.queue.submit([encoder.finish()]);
+      return;
+    }
+
+    // Fallback Canvas2D path
+    const ctx2d = this.ctx2d;
+    if (ctx2d) {
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx2d.fillStyle = "#0e1014";
+      ctx2d.fillRect(0, 0, cssW, cssH);
+      for (let i = 0; i < this.quadCount; i++) {
+        const o = i * FLOATS_PER_QUAD;
+        const r = Math.round((this.quadData[o + 4] ?? 0) * 255);
+        const g = Math.round((this.quadData[o + 5] ?? 0) * 255);
+        const b = Math.round((this.quadData[o + 6] ?? 0) * 255);
+        const a = this.quadData[o + 7] ?? 1;
+        ctx2d.fillStyle = `rgba(${r},${g},${b},${a})`;
+        ctx2d.fillRect(this.quadData[o]!, this.quadData[o + 1]!, this.quadData[o + 2]!, this.quadData[o + 3]!);
+      }
+    }
+  }
+}
