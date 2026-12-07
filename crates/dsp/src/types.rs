@@ -4,6 +4,22 @@ use core::f32::consts::FRAC_PI_4;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Samples(pub u64);
 
+/// Frequency in Hertz, safely clamped for audio DSP filters.
+#[derive(Copy, Clone, Debug, Default, PartialEq, PartialOrd)]
+pub struct Hz(pub f32);
+
+impl Hz {
+    #[inline]
+    pub fn clamped(val: f32, max_hz: f32) -> Self {
+        let hi = max_hz.max(10.0);
+        if !val.is_finite() {
+            Self(1000.0_f32.clamp(10.0, hi))
+        } else {
+            Self(val.clamp(10.0, hi))
+        }
+    }
+}
+
 /// Decibel value (0.0 dB = unity, <= -96.0 dB = silence).
 #[derive(Copy, Clone, Debug, Default, PartialEq, PartialOrd)]
 pub struct Db(pub f32);

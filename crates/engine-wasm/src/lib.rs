@@ -1,8 +1,13 @@
 use core::cell::UnsafeCell;
-use slopdaw_dsp::{Clip, Db, Engine, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, Samples};
+use slopdaw_dsp::{
+    ANALYZER_TARGET_NONE, AnalyzerTarget, Clip, Db, Engine, EqFilterType, EqSlope, Hz,
+    MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, SPECTRUM_BINS, Samples,
+};
 
 pub const TELEMETRY_HEADER: usize = 7;
-pub const TELEMETRY_LEN: usize = TELEMETRY_HEADER + MAX_TRACKS * 4;
+pub const TELEMETRY_SPECTRUM_PRE_OFFSET: usize = TELEMETRY_HEADER + MAX_TRACKS * 4;
+pub const TELEMETRY_SPECTRUM_POST_OFFSET: usize = TELEMETRY_SPECTRUM_PRE_OFFSET + SPECTRUM_BINS;
+pub const TELEMETRY_LEN: usize = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -243,6 +248,65 @@ pub extern "C" fn engine_remove_clip(track_id: u32, clip_id: u32) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_eq_enabled(target_id: u32, enabled: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_eq_enabled(target_id as usize, enabled != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_eq_output_gain_db(target_id: u32, db: f32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_eq_output_gain_db(target_id as usize, Db(db));
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_set_eq_band(
+    target_id: u32,
+    band_idx: u32,
+    enabled: u32,
+    bypassed: u32,
+    filter_type: u32,
+    slope: u32,
+    freq_hz: f32,
+    gain_db: f32,
+    q: f32,
+) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_eq_band(
+            target_id as usize,
+            band_idx as usize,
+            enabled != 0,
+            bypassed != 0,
+            EqFilterType::from_u32(filter_type),
+            EqSlope::from_u32(slope),
+            Hz(freq_hz),
+            Db(gain_db),
+            q,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_analyzer_target(target_id: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        let id = target_id as usize;
+        let target = if target_id == ANALYZER_TARGET_NONE {
+            AnalyzerTarget::None
+        } else if id == MASTER_TARGET_ID {
+            AnalyzerTarget::Master
+        } else if id < MAX_TRACKS {
+            AnalyzerTarget::Track(id)
+        } else {
+            AnalyzerTarget::None
+        };
+        engine.set_analyzer_target(target);
+    }
+}
+
 /// Real-time audio render entrypoint (zero allocations).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_process(num_samples: usize) {
@@ -273,4 +337,9 @@ pub extern "C" fn engine_process(num_samples: usize) {
         s.telemetry[base + 2] = track.rms_l;
         s.telemetry[base + 3] = track.rms_r;
     }
+
+    s.telemetry[TELEMETRY_SPECTRUM_PRE_OFFSET..TELEMETRY_SPECTRUM_POST_OFFSET]
+        .copy_from_slice(&engine.analyzer.pre_db);
+    s.telemetry[TELEMETRY_SPECTRUM_POST_OFFSET..TELEMETRY_LEN]
+        .copy_from_slice(&engine.analyzer.post_db);
 }

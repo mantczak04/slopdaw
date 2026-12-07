@@ -1,9 +1,13 @@
 use core::f32::consts::TAU;
 
+use crate::eq::{EqFilterType, EqSlope, ParametricEq};
+use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
 use crate::simd::{apply_gain_ramp, flush_denormal, mix_add_gain, peak_and_sum_sq};
-use crate::types::{Db, LinearGain, Pan, Samples};
+use crate::types::{Db, Hz, LinearGain, Pan, Samples};
 
 pub const MAX_TRACKS: usize = 32;
+pub const MASTER_TARGET_ID: usize = MAX_TRACKS;
+pub const ANALYZER_TARGET_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
@@ -45,6 +49,7 @@ pub struct Track {
     gain_l_smooth: f32,
     gain_r_smooth: f32,
     pub clips: Vec<Clip>,
+    pub eq: ParametricEq,
     pub peak_l: f32,
     pub peak_r: f32,
     pub rms_l: f32,
@@ -62,6 +67,7 @@ impl Track {
             gain_l_smooth: 1.0,
             gain_r_smooth: 1.0,
             clips: Vec::with_capacity(MAX_CLIPS_PER_TRACK),
+            eq: ParametricEq::new(),
             peak_l: 0.0,
             peak_r: 0.0,
             rms_l: 0.0,
@@ -96,6 +102,8 @@ pub struct Engine {
     pub master_rms_l: f32,
     pub master_rms_r: f32,
     pub tracks: Vec<Track>,
+    pub master_eq: ParametricEq,
+    pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
     scratch_l: [f32; MAX_BLOCK_SIZE],
     scratch_r: [f32; MAX_BLOCK_SIZE],
@@ -131,6 +139,8 @@ impl Engine {
             master_rms_l: 0.0,
             master_rms_r: 0.0,
             tracks,
+            master_eq: ParametricEq::new(),
+            analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
             scratch_l: [0.0; MAX_BLOCK_SIZE],
             scratch_r: [0.0; MAX_BLOCK_SIZE],
@@ -194,8 +204,63 @@ impl Engine {
             track.active = active;
             if !active {
                 track.clips.clear();
+                track.eq = ParametricEq::new();
             }
         }
+    }
+
+    fn eq_mut(&mut self, target_id: usize) -> Option<&mut ParametricEq> {
+        if target_id == MASTER_TARGET_ID {
+            Some(&mut self.master_eq)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| &mut t.eq)
+        }
+    }
+
+    pub fn set_eq_enabled(&mut self, target_id: usize, enabled: bool) {
+        if let Some(eq) = self.eq_mut(target_id) {
+            eq.enabled = enabled;
+        }
+    }
+
+    pub fn set_eq_output_gain_db(&mut self, target_id: usize, db: Db) {
+        if let Some(eq) = self.eq_mut(target_id) {
+            eq.set_output_gain_db(db);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_eq_band(
+        &mut self,
+        target_id: usize,
+        band_idx: usize,
+        enabled: bool,
+        bypassed: bool,
+        filter_type: EqFilterType,
+        slope: EqSlope,
+        freq_hz: Hz,
+        gain_db: Db,
+        q: f32,
+    ) {
+        let sr = self.sample_rate;
+        if let Some(eq) = self.eq_mut(target_id)
+            && let Some(band) = eq.bands.get_mut(band_idx)
+        {
+            band.set_params(
+                enabled,
+                bypassed,
+                filter_type,
+                slope,
+                freq_hz,
+                gain_db,
+                q,
+                sr,
+            );
+        }
+    }
+
+    pub fn set_analyzer_target(&mut self, target: AnalyzerTarget) {
+        self.analyzer.set_target(target);
     }
 
     pub fn set_track_gain_db(&mut self, track_id: usize, db: Db) {
@@ -257,6 +322,7 @@ impl Engine {
             for track in &mut self.tracks {
                 track.decay_meters();
             }
+            self.analyzer.decay_silent();
             self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
             self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
             self.master_rms_l = flush_denormal(self.master_rms_l * 0.85);
@@ -294,7 +360,20 @@ impl Engine {
             rendered += chunk;
         }
 
-        // Master gain ramp + master metering.
+        // Master EQ + spectrum analysis + gain ramp + metering.
+        let inspect_master = self.analyzer.target() == AnalyzerTarget::Master;
+        if inspect_master {
+            self.analyzer.push_pre(&out_l[..n], &out_r[..n]);
+        }
+        if self.master_eq.is_processing() {
+            self.master_eq
+                .process_block(&mut out_l[..n], &mut out_r[..n], self.sample_rate);
+        }
+        if inspect_master {
+            self.analyzer.push_post(&out_l[..n], &out_r[..n]);
+        }
+        self.analyzer.tick();
+
         let target = self.master_gain_target.0;
         let next = self.master_gain_smooth + (target - self.master_gain_smooth) * 0.35;
         apply_gain_ramp(&mut out_l[..n], self.master_gain_smooth, next);
@@ -317,7 +396,9 @@ impl Engine {
         let any_solo = self.tracks.iter().any(|t| t.active && t.solo);
         let inv_n = 1.0 / (n as f32);
 
-        for track in &mut self.tracks {
+        let analyzer_target = self.analyzer.target();
+
+        for (track_idx, track) in self.tracks.iter_mut().enumerate() {
             if !track.active {
                 track.decay_meters();
                 continue;
@@ -377,6 +458,25 @@ impl Engine {
                     g,
                 );
                 has_signal = true;
+            }
+
+            let is_inspected = analyzer_target == AnalyzerTarget::Track(track_idx);
+            let run_eq = track.eq.is_processing() && (has_signal || track.eq.has_tail());
+            if is_inspected {
+                self.analyzer
+                    .push_pre(&self.scratch_l[..n], &self.scratch_r[..n]);
+            }
+            if run_eq {
+                track.eq.process_block(
+                    &mut self.scratch_l[..n],
+                    &mut self.scratch_r[..n],
+                    self.sample_rate,
+                );
+                has_signal = true;
+            }
+            if is_inspected {
+                self.analyzer
+                    .push_post(&self.scratch_l[..n], &self.scratch_r[..n]);
             }
 
             let next_l = track.gain_l_smooth + (target_l - track.gain_l_smooth) * 0.35;

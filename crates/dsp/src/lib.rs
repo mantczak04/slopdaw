@@ -1,15 +1,26 @@
 pub mod engine;
+pub mod eq;
+pub mod fft;
 pub mod simd;
 pub mod types;
 
-pub use engine::{AudioAsset, Clip, Engine, MAX_ASSETS, MAX_BLOCK_SIZE, MAX_TRACKS, Track};
-pub use types::{Db, LinearGain, Pan, Samples};
+pub use engine::{
+    ANALYZER_TARGET_NONE, AudioAsset, Clip, Engine, MASTER_TARGET_ID, MAX_ASSETS, MAX_BLOCK_SIZE,
+    MAX_TRACKS, Track,
+};
+pub use eq::{EQ_SUBBLOCK, EqBand, EqFilterType, EqSlope, MAX_EQ_BANDS, ParametricEq};
+pub use fft::{
+    AnalyzerTarget, FFT_SIZE, SPECTRUM_BINS, SPECTRUM_FLOOR_DB, SPECTRUM_MAX_HZ, SPECTRUM_MIN_HZ,
+    SpectrumAnalyzer,
+};
+pub use types::{Db, Hz, LinearGain, Pan, Samples};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::Cell;
+    use core::f32::consts::{FRAC_1_SQRT_2, TAU};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::alloc::System;
 
@@ -59,6 +70,52 @@ mod tests {
             }
         ));
 
+        engine.set_eq_band(
+            0,
+            0,
+            true,
+            false,
+            EqFilterType::LowCut,
+            EqSlope::Db24,
+            Hz(90.0),
+            Db(0.0),
+            FRAC_1_SQRT_2,
+        );
+        engine.set_eq_band(
+            0,
+            1,
+            true,
+            false,
+            EqFilterType::Bell,
+            EqSlope::Db12,
+            Hz(1200.0),
+            Db(4.5),
+            1.4,
+        );
+        engine.set_eq_band(
+            0,
+            2,
+            true,
+            false,
+            EqFilterType::HighShelf,
+            EqSlope::Db12,
+            Hz(8000.0),
+            Db(-3.0),
+            FRAC_1_SQRT_2,
+        );
+        engine.set_eq_band(
+            MASTER_TARGET_ID,
+            0,
+            true,
+            false,
+            EqFilterType::Bell,
+            EqSlope::Db12,
+            Hz(250.0),
+            Db(-2.0),
+            1.2,
+        );
+        engine.set_analyzer_target(AnalyzerTarget::Track(0));
+
         engine.set_loop(true, Samples(100), Samples(300));
         engine.set_metronome(true);
         engine.seek(Samples(250));
@@ -85,6 +142,156 @@ mod tests {
         );
         // Playhead must stay inside [100, 300)
         assert!(engine.playhead().0 >= 100 && engine.playhead().0 < 300);
+    }
+
+    #[test]
+    fn parametric_eq_matches_analytic_response_and_stays_stable_under_modulation() {
+        let sr = 48_000.0;
+        let mut eq = ParametricEq::new();
+        eq.bands[0].set_params(
+            true,
+            false,
+            EqFilterType::LowCut,
+            EqSlope::Db24,
+            Hz(180.0),
+            Db(0.0),
+            FRAC_1_SQRT_2,
+            sr,
+        );
+        eq.bands[1].set_params(
+            true,
+            false,
+            EqFilterType::Bell,
+            EqSlope::Db12,
+            Hz(1000.0),
+            Db(6.0),
+            1.4,
+            sr,
+        );
+        eq.bands[2].set_params(
+            true,
+            false,
+            EqFilterType::HighShelf,
+            EqSlope::Db12,
+            Hz(6000.0),
+            Db(-6.0),
+            FRAC_1_SQRT_2,
+            sr,
+        );
+
+        for &test_freq in &[100.0_f32, 1000.0_f32, 8000.0_f32] {
+            let mut probe_eq = eq.clone();
+            let total_samples = 16_384;
+            let skip = 8192;
+            let mut sum_sq_in = 0.0_f64;
+            let mut sum_sq_out = 0.0_f64;
+            let mut idx = 0usize;
+            while idx < total_samples {
+                let n = (total_samples - idx).min(MAX_BLOCK_SIZE);
+                let mut in_l = [0.0_f32; MAX_BLOCK_SIZE];
+                let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+                let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+                for i in 0..n {
+                    let s = (TAU * test_freq * ((idx + i) as f32) / sr).sin();
+                    in_l[i] = s;
+                    l[i] = s;
+                    r[i] = s;
+                }
+                probe_eq.process_block(&mut l[..n], &mut r[..n], sr);
+                for (i, (&s_in, &s_out)) in in_l[..n].iter().zip(&l[..n]).enumerate() {
+                    if idx + i >= skip {
+                        sum_sq_in += (s_in as f64) * (s_in as f64);
+                        sum_sq_out += (s_out as f64) * (s_out as f64);
+                    }
+                }
+                idx += n;
+            }
+            let measured_db = 10.0 * (sum_sq_out / sum_sq_in).log10() as f32;
+            let expected_db = eq.magnitude_db(test_freq, sr);
+            assert!(
+                (measured_db - expected_db).abs() < 0.3,
+                "freq={test_freq}Hz measured={measured_db:.2}dB expected={expected_db:.2}dB"
+            );
+        }
+
+        // Rapid modulation stability test across extreme parameter bounds
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+        for step in 0..200 {
+            let phase = step as f32;
+            let freq = if step % 2 == 0 { 25.0 } else { 18_000.0 };
+            let gain = if step % 3 == 0 { 24.0 } else { -24.0 };
+            let q = if step % 2 == 0 { 0.15 } else { 18.0 };
+            eq.bands[1].set_params(
+                true,
+                false,
+                EqFilterType::Bell,
+                EqSlope::Db12,
+                Hz(freq),
+                Db(gain),
+                q,
+                sr,
+            );
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = (TAU * 440.0 * (phase * MAX_BLOCK_SIZE as f32 + i as f32) / sr).sin() * 0.5;
+                l[i] = s;
+                r[i] = s;
+            }
+            eq.process_block(&mut l, &mut r, sr);
+            for (&sl, &sr_val) in l.iter().zip(r.iter()) {
+                assert!(
+                    sl.is_finite()
+                        && sr_val.is_finite()
+                        && sl.abs() < 100.0
+                        && sr_val.abs() < 100.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fft_analyzer_detects_1khz_tone() {
+        let sr = 48_000.0_f32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        analyzer.set_target(AnalyzerTarget::Master);
+
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+        for blk in 0..32 {
+            for i in 0..MAX_BLOCK_SIZE {
+                let sample_idx = blk * MAX_BLOCK_SIZE + i;
+                let s = (TAU * 1000.0 * (sample_idx as f32) / sr).sin();
+                l[i] = s;
+                r[i] = s;
+            }
+            analyzer.push_pre(&l, &r);
+            analyzer.push_post(&l, &r);
+            analyzer.tick();
+        }
+
+        let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
+        let bin_1k = ((1000.0_f32 / SPECTRUM_MIN_HZ).ln() / ratio.ln() * SPECTRUM_BINS as f32)
+            .floor() as usize;
+        let bin_100 = ((100.0_f32 / SPECTRUM_MIN_HZ).ln() / ratio.ln() * SPECTRUM_BINS as f32)
+            .floor() as usize;
+        let bin_10k = ((10_000.0_f32 / SPECTRUM_MIN_HZ).ln() / ratio.ln() * SPECTRUM_BINS as f32)
+            .floor() as usize;
+
+        let peak_1k = analyzer.post_db
+            [bin_1k.saturating_sub(1)..=(bin_1k + 1).min(SPECTRUM_BINS - 1)]
+            .iter()
+            .copied()
+            .fold(SPECTRUM_FLOOR_DB, f32::max);
+        assert!(
+            (-2.0..=1.5).contains(&peak_1k),
+            "expected ~0 dB peak near 1 kHz, got {peak_1k:.2} dB"
+        );
+        assert!(
+            analyzer.post_db[bin_100] < -40.0 && analyzer.post_db[bin_10k] < -40.0,
+            "expected low noise floor away from 1 kHz: 100Hz={:.2}, 10kHz={:.2}",
+            analyzer.post_db[bin_100],
+            analyzer.post_db[bin_10k]
+        );
     }
 
     #[test]
