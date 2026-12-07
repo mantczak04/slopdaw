@@ -1,8 +1,276 @@
-use slopdaw_dsp::LinearGain;
+use core::cell::UnsafeCell;
+use slopdaw_dsp::{Clip, Db, Engine, MAX_BLOCK_SIZE, MAX_TRACKS, Pan, Samples};
 
-/// Minimal ABI smoke export; replaced by the full engine ABI in M1.
+pub const TELEMETRY_HEADER: usize = 7;
+pub const TELEMETRY_LEN: usize = TELEMETRY_HEADER + MAX_TRACKS * 4;
+
+struct WasmState {
+    engine: Option<Engine>,
+    out_l: [f32; MAX_BLOCK_SIZE],
+    out_r: [f32; MAX_BLOCK_SIZE],
+    telemetry: [f32; TELEMETRY_LEN],
+}
+
+/// Single-threaded WASM module state (runs exclusively on one AudioWorklet or Worker thread).
+struct GlobalState(UnsafeCell<WasmState>);
+
+// SAFETY: WASM linear memory is owned by a single JS AudioWorklet / Worker thread.
+unsafe impl Sync for GlobalState {}
+
+static STATE: GlobalState = GlobalState(UnsafeCell::new(WasmState {
+    engine: None,
+    out_l: [0.0; MAX_BLOCK_SIZE],
+    out_r: [0.0; MAX_BLOCK_SIZE],
+    telemetry: [0.0; TELEMETRY_LEN],
+}));
+
+#[inline]
+fn state_mut() -> &'static mut WasmState {
+    // SAFETY: single-threaded WASM execution; no re-entrant calls.
+    unsafe { &mut *STATE.0.get() }
+}
+
+#[inline]
+fn u64_from_parts(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_abi_version() -> u32 {
-    let _ = LinearGain::UNITY;
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_init(sample_rate: f32) {
+    let s = state_mut();
+    s.engine = Some(Engine::new(sample_rate));
+    s.out_l.fill(0.0);
+    s.out_r.fill(0.0);
+    s.telemetry.fill(0.0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_out_l_ptr() -> *mut f32 {
+    state_mut().out_l.as_mut_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_out_r_ptr() -> *mut f32 {
+    state_mut().out_r.as_mut_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_telemetry_ptr() -> *const f32 {
+    state_mut().telemetry.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_telemetry_len() -> usize {
+    TELEMETRY_LEN
+}
+
+/// Off-RT helper: allocate a contiguous f32 buffer in WASM linear memory for PCM transfer.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_alloc_f32(len: usize) -> *mut f32 {
+    let mut buf = vec![0.0_f32; len];
+    let ptr = buf.as_mut_ptr();
+    core::mem::forget(buf);
+    ptr
+}
+
+/// Off-RT helper: free a buffer allocated by `engine_alloc_f32`.
+///
+/// # Safety
+/// `ptr` and `len` must match a prior `engine_alloc_f32(len)` call and not be freed twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engine_free_f32(ptr: *mut f32, len: usize) {
+    if !ptr.is_null() {
+        let _ = unsafe { Vec::from_raw_parts(ptr, len, len) };
+    }
+}
+
+/// Off-RT: copy planar stereo PCM from WASM linear memory into an asset slot.
+///
+/// # Safety
+/// `left_ptr` and `right_ptr` must be valid for `len` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engine_load_asset(
+    asset_id: u32,
+    left_ptr: *const f32,
+    right_ptr: *const f32,
+    len: usize,
+) -> u32 {
+    let Some(engine) = state_mut().engine.as_mut() else {
+        return 0;
+    };
+    if left_ptr.is_null() || right_ptr.is_null() {
+        return 0;
+    }
+    let left = unsafe { core::slice::from_raw_parts(left_ptr, len) }.to_vec();
+    let right = unsafe { core::slice::from_raw_parts(right_ptr, len) }.to_vec();
+    u32::from(engine.load_asset(asset_id as usize, left, right))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_free_asset(asset_id: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.free_asset(asset_id as usize);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_playing(playing: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_playing(playing != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_seek(pos_lo: u32, pos_hi: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.seek(Samples(u64_from_parts(pos_lo, pos_hi)));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_bpm(bpm: f32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_bpm(bpm);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_loop(
+    enabled: u32,
+    start_lo: u32,
+    start_hi: u32,
+    end_lo: u32,
+    end_hi: u32,
+) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_loop(
+            enabled != 0,
+            Samples(u64_from_parts(start_lo, start_hi)),
+            Samples(u64_from_parts(end_lo, end_hi)),
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_metronome(enabled: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_metronome(enabled != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_master_gain_db(db: f32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_master_gain_db(Db(db));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_track_active(track_id: u32, active: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_track_active(track_id as usize, active != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_track_gain_db(track_id: u32, db: f32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_track_gain_db(track_id as usize, Db(db));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_track_pan(track_id: u32, pan: f32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_track_pan(track_id as usize, Pan::new(pan));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_track_mute(track_id: u32, muted: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_track_mute(track_id as usize, muted != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_track_solo(track_id: u32, solo: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_track_solo(track_id as usize, solo != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_upsert_clip(
+    track_id: u32,
+    clip_id: u32,
+    asset_id: u32,
+    start_lo: u32,
+    start_hi: u32,
+    offset_lo: u32,
+    offset_hi: u32,
+    len_lo: u32,
+    len_hi: u32,
+    gain_db: f32,
+) -> u32 {
+    let Some(engine) = state_mut().engine.as_mut() else {
+        return 0;
+    };
+    let ok = engine.upsert_clip(
+        track_id as usize,
+        Clip {
+            id: clip_id,
+            asset_id: asset_id as usize,
+            start_sample: Samples(u64_from_parts(start_lo, start_hi)),
+            offset_sample: Samples(u64_from_parts(offset_lo, offset_hi)),
+            length_samples: Samples(u64_from_parts(len_lo, len_hi)),
+            gain: Db(gain_db).to_linear(),
+        },
+    );
+    u32::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_remove_clip(track_id: u32, clip_id: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.remove_clip(track_id as usize, clip_id);
+    }
+}
+
+/// Real-time audio render entrypoint (zero allocations).
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_process(num_samples: usize) {
+    let s = state_mut();
+    let n = num_samples.min(MAX_BLOCK_SIZE);
+    let Some(engine) = s.engine.as_mut() else {
+        s.out_l[..n].fill(0.0);
+        s.out_r[..n].fill(0.0);
+        return;
+    };
+
+    engine.process_block(&mut s.out_l[..n], &mut s.out_r[..n]);
+
+    // Write flat telemetry snapshot (exact 48-bit sample playhead via two 24-bit f32 parts).
+    let pos = engine.playhead().0;
+    s.telemetry[0] = (pos & 0x00FF_FFFF) as f32;
+    s.telemetry[1] = ((pos >> 24) & 0x00FF_FFFF) as f32;
+    s.telemetry[2] = if engine.is_playing() { 1.0 } else { 0.0 };
+    s.telemetry[3] = engine.master_peak_l;
+    s.telemetry[4] = engine.master_peak_r;
+    s.telemetry[5] = engine.master_rms_l;
+    s.telemetry[6] = engine.master_rms_r;
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_HEADER + i * 4;
+        s.telemetry[base] = track.peak_l;
+        s.telemetry[base + 1] = track.peak_r;
+        s.telemetry[base + 2] = track.rms_l;
+        s.telemetry[base + 3] = track.rms_r;
+    }
 }

@@ -1,0 +1,436 @@
+use core::f32::consts::TAU;
+
+use crate::simd::{apply_gain_ramp, flush_denormal, mix_add_gain, peak_and_sum_sq};
+use crate::types::{Db, LinearGain, Pan, Samples};
+
+pub const MAX_TRACKS: usize = 32;
+pub const MAX_CLIPS_PER_TRACK: usize = 64;
+pub const MAX_ASSETS: usize = 128;
+pub const MAX_BLOCK_SIZE: usize = 128;
+
+/// Stereo planar audio buffer owned off the real-time path.
+#[derive(Clone, Debug)]
+pub struct AudioAsset {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+impl AudioAsset {
+    pub fn len(&self) -> usize {
+        self.left.len().min(self.right.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Clip {
+    pub id: u32,
+    pub asset_id: usize,
+    pub start_sample: Samples,
+    pub offset_sample: Samples,
+    pub length_samples: Samples,
+    pub gain: LinearGain,
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub active: bool,
+    pub gain_target: LinearGain,
+    pub pan: Pan,
+    pub muted: bool,
+    pub solo: bool,
+    gain_l_smooth: f32,
+    gain_r_smooth: f32,
+    pub clips: Vec<Clip>,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+}
+
+impl Track {
+    fn new() -> Self {
+        Self {
+            active: false,
+            gain_target: LinearGain::UNITY,
+            pan: Pan::CENTER,
+            muted: false,
+            solo: false,
+            gain_l_smooth: 1.0,
+            gain_r_smooth: 1.0,
+            clips: Vec::with_capacity(MAX_CLIPS_PER_TRACK),
+            peak_l: 0.0,
+            peak_r: 0.0,
+            rms_l: 0.0,
+            rms_r: 0.0,
+        }
+    }
+
+    #[inline]
+    fn decay_meters(&mut self) {
+        self.peak_l = flush_denormal(self.peak_l * 0.85);
+        self.peak_r = flush_denormal(self.peak_r * 0.85);
+        self.rms_l = flush_denormal(self.rms_l * 0.85);
+        self.rms_r = flush_denormal(self.rms_r * 0.85);
+    }
+}
+
+/// Real-time multi-track stereo audio engine.
+/// All buffers and track/clip slots are preallocated so `process_block` performs zero heap allocations.
+pub struct Engine {
+    sample_rate: f32,
+    playing: bool,
+    playhead: Samples,
+    bpm: f32,
+    loop_enabled: bool,
+    loop_start: Samples,
+    loop_end: Samples,
+    metronome_enabled: bool,
+    master_gain_target: LinearGain,
+    master_gain_smooth: f32,
+    pub master_peak_l: f32,
+    pub master_peak_r: f32,
+    pub master_rms_l: f32,
+    pub master_rms_r: f32,
+    pub tracks: Vec<Track>,
+    assets: Vec<Option<AudioAsset>>,
+    scratch_l: [f32; MAX_BLOCK_SIZE],
+    scratch_r: [f32; MAX_BLOCK_SIZE],
+}
+
+impl Engine {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        let mut tracks = Vec::with_capacity(MAX_TRACKS);
+        for _ in 0..MAX_TRACKS {
+            tracks.push(Track::new());
+        }
+        let mut assets = Vec::with_capacity(MAX_ASSETS);
+        assets.resize_with(MAX_ASSETS, || None);
+
+        Self {
+            sample_rate: sr,
+            playing: false,
+            playhead: Samples(0),
+            bpm: 120.0,
+            loop_enabled: false,
+            loop_start: Samples(0),
+            loop_end: Samples(0),
+            metronome_enabled: false,
+            master_gain_target: LinearGain::UNITY,
+            master_gain_smooth: 1.0,
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+            master_rms_l: 0.0,
+            master_rms_r: 0.0,
+            tracks,
+            assets,
+            scratch_l: [0.0; MAX_BLOCK_SIZE],
+            scratch_r: [0.0; MAX_BLOCK_SIZE],
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn playhead(&self) -> Samples {
+        self.playhead
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+    }
+
+    pub fn seek(&mut self, pos: Samples) {
+        self.playhead = pos;
+    }
+
+    pub fn set_bpm(&mut self, bpm: f32) {
+        if bpm.is_finite() {
+            self.bpm = bpm.clamp(20.0, 300.0);
+        }
+    }
+
+    pub fn set_loop(&mut self, enabled: bool, start: Samples, end: Samples) {
+        self.loop_enabled = enabled;
+        self.loop_start = start;
+        self.loop_end = end;
+    }
+
+    pub fn set_metronome(&mut self, enabled: bool) {
+        self.metronome_enabled = enabled;
+    }
+
+    pub fn set_master_gain_db(&mut self, db: Db) {
+        self.master_gain_target = db.to_linear();
+    }
+
+    /// Off-RT: store decoded stereo PCM in an asset slot.
+    pub fn load_asset(&mut self, asset_id: usize, left: Vec<f32>, right: Vec<f32>) -> bool {
+        if asset_id >= self.assets.len() || left.len() != right.len() {
+            return false;
+        }
+        self.assets[asset_id] = Some(AudioAsset { left, right });
+        true
+    }
+
+    /// Off-RT: release an asset slot.
+    pub fn free_asset(&mut self, asset_id: usize) {
+        if let Some(slot) = self.assets.get_mut(asset_id) {
+            *slot = None;
+        }
+    }
+
+    pub fn set_track_active(&mut self, track_id: usize, active: bool) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.active = active;
+            if !active {
+                track.clips.clear();
+            }
+        }
+    }
+
+    pub fn set_track_gain_db(&mut self, track_id: usize, db: Db) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.gain_target = db.to_linear();
+        }
+    }
+
+    pub fn set_track_pan(&mut self, track_id: usize, pan: Pan) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.pan = pan;
+        }
+    }
+
+    pub fn set_track_mute(&mut self, track_id: usize, muted: bool) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.muted = muted;
+        }
+    }
+
+    pub fn set_track_solo(&mut self, track_id: usize, solo: bool) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.solo = solo;
+        }
+    }
+
+    /// Insert or update a clip on a track (does not allocate while `clips.len() < MAX_CLIPS_PER_TRACK`).
+    pub fn upsert_clip(&mut self, track_id: usize, clip: Clip) -> bool {
+        let Some(track) = self.tracks.get_mut(track_id) else {
+            return false;
+        };
+        if let Some(existing) = track.clips.iter_mut().find(|c| c.id == clip.id) {
+            *existing = clip;
+            return true;
+        }
+        if track.clips.len() >= MAX_CLIPS_PER_TRACK {
+            return false;
+        }
+        track.clips.push(clip);
+        true
+    }
+
+    pub fn remove_clip(&mut self, track_id: usize, clip_id: u32) {
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.clips.retain(|c| c.id != clip_id);
+        }
+    }
+
+    /// Real-time audio render callback. Zero heap allocations, zero locks.
+    pub fn process_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = out_l.len().min(out_r.len()).min(MAX_BLOCK_SIZE);
+        if n == 0 {
+            return;
+        }
+        out_l[..n].fill(0.0);
+        out_r[..n].fill(0.0);
+
+        if !self.playing {
+            for track in &mut self.tracks {
+                track.decay_meters();
+            }
+            self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
+            self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
+            self.master_rms_l = flush_denormal(self.master_rms_l * 0.85);
+            self.master_rms_r = flush_denormal(self.master_rms_r * 0.85);
+            return;
+        }
+
+        // Split across loop boundary for sample-accurate looping.
+        let mut rendered = 0;
+        while rendered < n {
+            let remaining = n - rendered;
+            let chunk = if self.loop_enabled
+                && self.loop_end > self.loop_start
+                && self.playhead < self.loop_end
+            {
+                let dist = (self.loop_end.0 - self.playhead.0) as usize;
+                remaining.min(dist.max(1))
+            } else {
+                remaining
+            };
+
+            self.render_subblock(
+                &mut out_l[rendered..rendered + chunk],
+                &mut out_r[rendered..rendered + chunk],
+            );
+
+            self.playhead = Samples(self.playhead.0 + chunk as u64);
+            if self.loop_enabled
+                && self.loop_end > self.loop_start
+                && self.playhead >= self.loop_end
+            {
+                self.playhead = self.loop_start;
+            }
+
+            rendered += chunk;
+        }
+
+        // Master gain ramp + master metering.
+        let target = self.master_gain_target.0;
+        let next = self.master_gain_smooth + (target - self.master_gain_smooth) * 0.35;
+        apply_gain_ramp(&mut out_l[..n], self.master_gain_smooth, next);
+        apply_gain_ramp(&mut out_r[..n], self.master_gain_smooth, next);
+        self.master_gain_smooth = next;
+
+        let (pl, sql) = peak_and_sum_sq(&out_l[..n]);
+        let (pr, sqr) = peak_and_sum_sq(&out_r[..n]);
+        let inv_n = 1.0 / (n as f32);
+        self.master_peak_l = pl.max(self.master_peak_l * 0.85);
+        self.master_peak_r = pr.max(self.master_peak_r * 0.85);
+        self.master_rms_l = (sql * inv_n).sqrt();
+        self.master_rms_r = (sqr * inv_n).sqrt();
+    }
+
+    fn render_subblock(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = out_l.len();
+        let block_start = self.playhead.0;
+        let block_end = block_start + n as u64;
+        let any_solo = self.tracks.iter().any(|t| t.active && t.solo);
+        let inv_n = 1.0 / (n as f32);
+
+        for track in &mut self.tracks {
+            if !track.active {
+                track.decay_meters();
+                continue;
+            }
+            let audible = if any_solo { track.solo } else { !track.muted };
+            let (pan_l, pan_r) = track.pan.stereo_gains();
+            let target_l = if audible {
+                track.gain_target.0 * pan_l
+            } else {
+                0.0
+            };
+            let target_r = if audible {
+                track.gain_target.0 * pan_r
+            } else {
+                0.0
+            };
+
+            self.scratch_l[..n].fill(0.0);
+            self.scratch_r[..n].fill(0.0);
+            let mut has_signal = false;
+
+            for clip in &track.clips {
+                let clip_start = clip.start_sample.0;
+                let clip_end = clip_start.saturating_add(clip.length_samples.0);
+                if clip_end <= block_start || clip_start >= block_end {
+                    continue;
+                }
+                let Some(Some(asset)) = self.assets.get(clip.asset_id) else {
+                    continue;
+                };
+                let asset_len = asset.len() as u64;
+                if asset_len == 0 {
+                    continue;
+                }
+
+                let overlap_start = block_start.max(clip_start);
+                let overlap_end = block_end.min(clip_end);
+                let dst_offset = (overlap_start - block_start) as usize;
+                let src_start = clip.offset_sample.0 + (overlap_start - clip_start);
+                if src_start >= asset_len {
+                    continue;
+                }
+                let count = ((overlap_end - overlap_start).min(asset_len - src_start)) as usize;
+                if count == 0 {
+                    continue;
+                }
+                let src_off = src_start as usize;
+                let g = clip.gain.0;
+                mix_add_gain(
+                    &mut self.scratch_l[dst_offset..dst_offset + count],
+                    &asset.left[src_off..src_off + count],
+                    g,
+                );
+                mix_add_gain(
+                    &mut self.scratch_r[dst_offset..dst_offset + count],
+                    &asset.right[src_off..src_off + count],
+                    g,
+                );
+                has_signal = true;
+            }
+
+            let next_l = track.gain_l_smooth + (target_l - track.gain_l_smooth) * 0.35;
+            let next_r = track.gain_r_smooth + (target_r - track.gain_r_smooth) * 0.35;
+
+            if has_signal {
+                apply_gain_ramp(&mut self.scratch_l[..n], track.gain_l_smooth, next_l);
+                apply_gain_ramp(&mut self.scratch_r[..n], track.gain_r_smooth, next_r);
+
+                let (pl, sql) = peak_and_sum_sq(&self.scratch_l[..n]);
+                let (pr, sqr) = peak_and_sum_sq(&self.scratch_r[..n]);
+                track.peak_l = pl.max(track.peak_l * 0.85);
+                track.peak_r = pr.max(track.peak_r * 0.85);
+                track.rms_l = (sql * inv_n).sqrt();
+                track.rms_r = (sqr * inv_n).sqrt();
+
+                mix_add_gain(out_l, &self.scratch_l[..n], 1.0);
+                mix_add_gain(out_r, &self.scratch_r[..n], 1.0);
+            } else {
+                track.decay_meters();
+            }
+
+            track.gain_l_smooth = next_l;
+            track.gain_r_smooth = next_r;
+        }
+
+        if self.metronome_enabled {
+            self.render_metronome(out_l, out_r, block_start);
+        }
+    }
+
+    fn render_metronome(&self, out_l: &mut [f32], out_r: &mut [f32], block_start: u64) {
+        let samples_per_beat = ((self.sample_rate as f64) * 60.0 / (self.bpm as f64))
+            .round()
+            .max(1.0) as u64;
+        let click_len = (self.sample_rate * 0.018) as u64; // 18 ms crisp click
+        let inv_sr = 1.0 / self.sample_rate;
+
+        for i in 0..out_l.len() {
+            let pos = block_start + i as u64;
+            let in_beat = pos % samples_per_beat;
+            if in_beat < click_len {
+                let beat_index = pos / samples_per_beat;
+                let freq = if beat_index.is_multiple_of(4) {
+                    1200.0_f32
+                } else {
+                    800.0_f32
+                };
+                let t = (in_beat as f32) * inv_sr;
+                let env = (-t * 220.0).exp();
+                let click = (TAU * freq * t).sin() * env * 0.28;
+                out_l[i] += click;
+                out_r[i] += click;
+            }
+        }
+    }
+}
