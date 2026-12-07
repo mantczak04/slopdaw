@@ -12,6 +12,11 @@ import {
 } from "../audio/eqMath";
 import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS } from "../audio/sab";
 
+export interface ClipRef {
+  readonly trackId: number;
+  readonly clipId: number;
+}
+
 export interface ClipState {
   readonly id: number;
   readonly assetId: number;
@@ -62,6 +67,9 @@ export class ProjectController {
 
   readonly fxZOrder: () => readonly number[];
   private readonly setFxZOrder: (v: readonly number[]) => void;
+
+  readonly selectedClip: () => ClipRef | null;
+  private readonly setSelectedClipSignal: (v: ClipRef | null) => void;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -125,6 +133,10 @@ export class ProjectController {
     const [fxZOrder, setFxZOrder] = createSignal<readonly number[]>([]);
     this.fxZOrder = fxZOrder;
     this.setFxZOrder = setFxZOrder;
+
+    const [selectedClip, setSelectedClipSignal] = createSignal<ClipRef | null>(null);
+    this.selectedClip = selectedClip;
+    this.setSelectedClipSignal = setSelectedClipSignal;
 
     const [bpm, setBpm] = createSignal(120);
     this.bpm = bpm;
@@ -290,9 +302,52 @@ export class ProjectController {
   }
 
   removeTrack(trackId: number): void {
+    const track = this.tracks.find((t) => t.id === trackId);
+    const assetIds = new Set(track?.clips.map((c) => c.assetId) ?? []);
+    if (this.selectedClip()?.trackId === trackId) {
+      this.setSelectedClipSignal(null);
+    }
     this.closeFx(trackId);
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
     this.audio.commands.setTrackActive(trackId, false);
+    for (const assetId of assetIds) {
+      this.releaseUnusedAsset(assetId);
+    }
+  }
+
+  selectClip(trackId: number, clipId: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    this.setSelectedClipSignal({ trackId, clipId });
+    this.setStatusText(`Selected ${clip.name} — press Delete to remove`);
+  }
+
+  clearClipSelection(): void {
+    if (this.selectedClip() !== null) {
+      this.setSelectedClipSignal(null);
+    }
+  }
+
+  private releaseUnusedAsset(assetId: number): void {
+    const stillUsed = this.tracks.some((t) => t.clips.some((c) => c.assetId === assetId));
+    if (!stillUsed) {
+      this.assets.delete(assetId);
+      this.audio.freeAsset(assetId);
+    }
+  }
+
+  removeClip(trackId: number, clipId: number): boolean {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return false;
+    this.setTracks((t) => t.id === trackId, "clips", (clips) => clips.filter((c) => c.id !== clipId));
+    const sel = this.selectedClip();
+    if (sel && sel.trackId === trackId && sel.clipId === clipId) {
+      this.setSelectedClipSignal(null);
+    }
+    this.audio.commands.removeClip(trackId, clipId);
+    this.releaseUnusedAsset(clip.assetId);
+    this.setStatusText(`Removed ${clip.name}`);
+    return true;
   }
 
   focusedFxTarget(): number | null {

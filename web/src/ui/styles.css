@@ -399,6 +399,68 @@ input[type="range"] {
   display: block;
 }
 
+.timeline-canvas:focus {
+  outline: none;
+}
+
+.clip-context-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 184px;
+  max-width: 240px;
+  background: var(--bg-1);
+  border: 1px solid #354057;
+  border-radius: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clip-menu-header {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-1);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-menu-item {
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-0);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.clip-menu-item:hover {
+  background: var(--bg-2);
+}
+
+.clip-menu-item.danger:hover {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+}
+
+.clip-menu-kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--text-1);
+}
+
 .drop-overlay {
   position: absolute;
   inset: 0;

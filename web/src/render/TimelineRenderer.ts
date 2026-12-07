@@ -13,6 +13,7 @@ export interface TimelineView {
   loopEnabled: boolean;
   loopStartSample: number;
   loopEndSample: number;
+  selectedClipId: number | null;
 }
 
 const WGSL_QUAD_SHADER = /* wgsl */ `
@@ -248,17 +249,34 @@ export class TimelineRenderer {
 
         const visX0 = Math.max(0, x0);
         const visX1 = Math.min(cssW, x1);
+        const visW = visX1 - visX0;
         const clipY = laneY + 4;
         const clipH = TRACK_HEIGHT_PX - 9;
+        const isSelected = view.selectedClipId === clip.id;
 
         // Clip body + colored top accent
-        this.pushQuad(visX0, clipY, visX1 - visX0, clipH, cr * 0.22, cg * 0.22, cb * 0.22, 0.9);
-        this.pushQuad(visX0, clipY, visX1 - visX0, 3, cr, cg, cb, 0.95);
-        // Subtle clip borders
-        this.pushQuad(visX0, clipY, 1, clipH, cr, cg, cb, 0.5);
-        this.pushQuad(visX1 - 1, clipY, 1, clipH, cr, cg, cb, 0.5);
+        if (isSelected) {
+          this.pushQuad(
+            visX0,
+            clipY,
+            visW,
+            clipH,
+            Math.min(1, cr * 0.34 + 0.08),
+            Math.min(1, cg * 0.34 + 0.08),
+            Math.min(1, cb * 0.34 + 0.08),
+            0.96,
+          );
+          this.pushQuad(visX0, clipY, visW, 4, cr * 0.55 + 0.45, cg * 0.55 + 0.45, cb * 0.55 + 0.45, 1.0);
+        } else {
+          this.pushQuad(visX0, clipY, visW, clipH, cr * 0.22, cg * 0.22, cb * 0.22, 0.9);
+          this.pushQuad(visX0, clipY, visW, 3, cr, cg, cb, 0.95);
+        }
 
         // Waveform bars (1 quad per pixel)
+        const waveR = isSelected ? cr * 0.72 + 0.28 : cr;
+        const waveG = isSelected ? cg * 0.72 + 0.28 : cg;
+        const waveB = isSelected ? cb * 0.72 + 0.28 : cb;
+        const waveA = isSelected ? (track.muted ? 0.42 : 0.98) : track.muted ? 0.32 : 0.88;
         const peaks = getPeaks(clip.assetId);
         if (peaks) {
           const level = selectPeakLevel(peaks, view.samplesPerPixel);
@@ -291,7 +309,28 @@ export class TimelineRenderer {
             const topY = midY - maxV * halfH;
             const botY = midY - minV * halfH;
             const barH = Math.max(1.2, botY - topY);
-            this.pushQuad(px, topY, 1, barH, cr, cg, cb, track.muted ? 0.32 : 0.88);
+            this.pushQuad(px, topY, 1, barH, waveR, waveG, waveB, waveA);
+          }
+        }
+
+        // Clip borders drawn on top of waveform bars
+        if (isSelected) {
+          const bw = 2;
+          this.pushQuad(visX0, clipY, visW, bw, 0.95, 0.98, 1.0, 0.96);
+          this.pushQuad(visX0, clipY + clipH - bw, visW, bw, 0.95, 0.98, 1.0, 0.96);
+          if (x0 >= -1) {
+            this.pushQuad(Math.max(0, x0), clipY, bw, clipH, 0.95, 0.98, 1.0, 0.96);
+          }
+          if (x1 <= cssW + 1) {
+            this.pushQuad(Math.min(cssW, x1) - bw, clipY, bw, clipH, 0.95, 0.98, 1.0, 0.96);
+          }
+        } else {
+          this.pushQuad(visX0, clipY + clipH - 1, visW, 1, cr, cg, cb, 0.35);
+          if (x0 >= -1) {
+            this.pushQuad(Math.max(0, x0), clipY, 1, clipH, cr, cg, cb, 0.5);
+          }
+          if (x1 <= cssW + 1) {
+            this.pushQuad(Math.min(cssW, x1) - 1, clipY, 1, clipH, cr, cg, cb, 0.5);
           }
         }
       }

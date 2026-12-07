@@ -2,6 +2,8 @@ import workletUrl from "./worklet?worker&url";
 import { buildPeakPyramid, type PeakPyramid } from "./peaks";
 import { CommandRingWriter, createCommandRingBuffer, createTelemetryBuffer } from "./sab";
 
+const MAX_ASSETS = 128;
+
 export interface DecodedAsset {
   readonly id: number;
   readonly name: string;
@@ -18,6 +20,7 @@ export class AudioEngineClient {
   readonly commands: CommandRingWriter;
   readonly telemetry: Float32Array;
   private nextAssetId = 0;
+  private readonly freeAssetIds: number[] = [];
   private initPromise: Promise<void> | null = null;
   sampleRate = 48_000;
 
@@ -162,7 +165,7 @@ export class AudioEngineClient {
     sr: number,
     lengthSamples: number,
   ): Promise<DecodedAsset> {
-    const assetId = this.nextAssetId++;
+    const assetId = this.nextAssetId < MAX_ASSETS ? this.nextAssetId++ : (this.freeAssetIds.shift() ?? 0);
     const peaks = buildPeakPyramid(left, right);
     const node = this.node!;
 
@@ -181,5 +184,12 @@ export class AudioEngineClient {
     });
 
     return { id: assetId, name, sampleRate: sr, lengthSamples, peaks };
+  }
+
+  freeAsset(assetId: number): void {
+    if (!this.freeAssetIds.includes(assetId)) {
+      this.freeAssetIds.push(assetId);
+    }
+    this.node?.port.postMessage({ type: "freeAsset", assetId });
   }
 }

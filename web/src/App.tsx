@@ -34,6 +34,13 @@ export default function App() {
   const [rendererBackend, setRendererBackend] = createSignal<string>("Init...");
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [rulerWidth, setRulerWidth] = createSignal(900);
+  const [clipMenu, setClipMenu] = createSignal<{
+    x: number;
+    y: number;
+    trackId: number;
+    clipId: number;
+    clipName: string;
+  } | null>(null);
 
   let canvasEl: HTMLCanvasElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
@@ -43,7 +50,13 @@ export default function App() {
   const trackMeterL = new Map<number, HTMLDivElement>();
   const trackMeterR = new Map<number, HTMLDivElement>();
 
-  let dragClip: { trackId: number; clip: ClipState; startMouseX: number; origStartSample: number } | null = null;
+  let dragClip: {
+    trackId: number;
+    clipId: number;
+    startMouseX: number;
+    origStartSample: number;
+    moved: boolean;
+  } | null = null;
   let scrubbingRuler = false;
   const eqRenderTicks = new Map<number, () => void>();
 
@@ -127,6 +140,7 @@ export default function App() {
           loopEnabled: project.loopEnabled(),
           loopStartSample: project.loopStartSample(),
           loopEndSample: project.loopEndSample(),
+          selectedClipId: project.selectedClip()?.clipId ?? null,
         },
         project.tracks,
         (assetId) => project.assets.get(assetId)?.peaks,
@@ -141,7 +155,13 @@ export default function App() {
     rafId = requestAnimationFrame(frame);
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
       if (e.code === "Space") {
         e.preventDefault();
         void project.togglePlay();
@@ -152,8 +172,30 @@ export default function App() {
         project.toggleLoop();
       } else if (e.key === "c" || e.key === "C") {
         project.toggleMetronome();
-      } else if (e.key === "Escape" && project.focusedFxTarget() !== null) {
-        project.closeFx();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        const sel = project.selectedClip();
+        if (sel) {
+          e.preventDefault();
+          if (dragClip && dragClip.trackId === sel.trackId && dragClip.clipId === sel.clipId) {
+            dragClip = null;
+          }
+          setClipMenu(null);
+          project.removeClip(sel.trackId, sel.clipId);
+        }
+      } else if (e.key === "Escape") {
+        if (clipMenu()) {
+          setClipMenu(null);
+        } else if (project.focusedFxTarget() !== null) {
+          project.closeFx();
+        } else {
+          project.clearClipSelection();
+        }
+      }
+    };
+
+    const onWindowMouseDown = (e: MouseEvent) => {
+      if (clipMenu() && !(e.target instanceof Element && e.target.closest(".clip-context-menu"))) {
+        setClipMenu(null);
       }
     };
 
@@ -164,17 +206,24 @@ export default function App() {
         void project.seek(scrollSamples() + x * samplesPerPixel());
       } else if (dragClip) {
         const dx = e.clientX - dragClip.startMouseX;
+        if (!dragClip.moved && Math.abs(dx) < 3) return;
+        dragClip.moved = true;
+        if (canvasEl) canvasEl.style.cursor = "grabbing";
         const deltaSamples = dx * samplesPerPixel();
-        project.moveClip(dragClip.trackId, dragClip.clip.id, dragClip.origStartSample + deltaSamples);
+        project.moveClip(dragClip.trackId, dragClip.clipId, dragClip.origStartSample + deltaSamples);
       }
     };
 
     const onWindowMouseUp = () => {
+      if (dragClip && canvasEl) {
+        canvasEl.style.cursor = "grab";
+      }
       scrubbingRuler = false;
       dragClip = null;
     };
 
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onWindowMouseDown);
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
 
@@ -183,10 +232,34 @@ export default function App() {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onWindowMouseDown);
       window.removeEventListener("mousemove", onWindowMouseMove);
       window.removeEventListener("mouseup", onWindowMouseUp);
     });
   });
+
+  const getTimelineCoords = (clientX: number, clientY: number): { trackIdx: number; sample: number } | null => {
+    if (!canvasEl) return null;
+    const rect = canvasEl.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    return {
+      trackIdx: Math.floor(y / TRACK_HEIGHT_PX),
+      sample: scrollSamples() + x * samplesPerPixel(),
+    };
+  };
+
+  const findClipAt = (trackIdx: number, sample: number): { trackId: number; clip: ClipState } | null => {
+    const track = project.tracks[trackIdx];
+    if (!track) return null;
+    for (let i = track.clips.length - 1; i >= 0; i--) {
+      const clip = track.clips[i]!;
+      if (sample >= clip.startSample && sample <= clip.startSample + clip.lengthSamples) {
+        return { trackId: track.id, clip };
+      }
+    }
+    return null;
+  };
 
   const handleRulerMouseDown = (e: MouseEvent) => {
     if (!canvasEl) return;
@@ -197,32 +270,56 @@ export default function App() {
   };
 
   const handleCanvasMouseDown = (e: MouseEvent) => {
-    if (!canvasEl) return;
-    const rect = canvasEl.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
-    const track = project.tracks[trackIdx];
-    const sampleAtClick = scrollSamples() + x * samplesPerPixel();
+    if (e.button !== 0 || !canvasEl) return;
+    setClipMenu(null);
+    canvasEl.focus({ preventScroll: true });
+    const coords = getTimelineCoords(e.clientX, e.clientY);
+    if (!coords) return;
 
-    if (track) {
-      for (const clip of track.clips) {
-        if (sampleAtClick >= clip.startSample && sampleAtClick <= clip.startSample + clip.lengthSamples) {
-          dragClip = {
-            trackId: track.id,
-            clip,
-            startMouseX: e.clientX,
-            origStartSample: clip.startSample,
-          };
-          return;
-        }
-      }
+    const hit = findClipAt(coords.trackIdx, coords.sample);
+    if (hit) {
+      project.selectClip(hit.trackId, hit.clip.id);
+      dragClip = {
+        trackId: hit.trackId,
+        clipId: hit.clip.id,
+        startMouseX: e.clientX,
+        origStartSample: hit.clip.startSample,
+        moved: false,
+      };
+      return;
     }
-    void project.seek(sampleAtClick);
+
+    project.clearClipSelection();
+    void project.seek(coords.sample);
+  };
+
+  const handleCanvasMouseMove = (e: MouseEvent) => {
+    if (dragClip || scrubbingRuler || !canvasEl) return;
+    const coords = getTimelineCoords(e.clientX, e.clientY);
+    const hit = coords ? findClipAt(coords.trackIdx, coords.sample) : null;
+    canvasEl.style.cursor = hit ? "grab" : "";
+  };
+
+  const handleCanvasContextMenu = (e: MouseEvent) => {
+    const coords = getTimelineCoords(e.clientX, e.clientY);
+    const hit = coords ? findClipAt(coords.trackIdx, coords.sample) : null;
+    if (!hit) {
+      setClipMenu(null);
+      return;
+    }
+    e.preventDefault();
+    project.selectClip(hit.trackId, hit.clip.id);
+    canvasEl?.focus({ preventScroll: true });
+    const menuW = 190;
+    const menuH = 68;
+    const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
+    const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY));
+    setClipMenu({ x, y, trackId: hit.trackId, clipId: hit.clip.id, clipName: hit.clip.name });
   };
 
   const handleTimelineWheel = (e: WheelEvent) => {
     e.preventDefault();
+    setClipMenu(null);
     if (e.ctrlKey || e.metaKey) {
       const factor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
       const rect = canvasEl?.getBoundingClientRect();
@@ -496,7 +593,13 @@ export default function App() {
             <canvas
               ref={canvasEl}
               class="timeline-canvas"
+              tabindex="0"
               onMouseDown={handleCanvasMouseDown}
+              onMouseMove={handleCanvasMouseMove}
+              onMouseLeave={() => {
+                if (!dragClip && canvasEl) canvasEl.style.cursor = "";
+              }}
+              onContextMenu={handleCanvasContextMenu}
               onWheel={handleTimelineWheel}
             />
             <Show when={!hasAnyClips() || draggingFiles()}>
@@ -528,6 +631,26 @@ export default function App() {
         )}
       </For>
 
+      <Show when={clipMenu()}>
+        {(menu) => (
+          <div class="clip-context-menu" style={{ left: `${menu().x}px`, top: `${menu().y}px` }}>
+            <div class="clip-menu-header" title={menu().clipName}>
+              {menu().clipName}
+            </div>
+            <button
+              class="clip-menu-item danger"
+              onClick={() => {
+                project.removeClip(menu().trackId, menu().clipId);
+                setClipMenu(null);
+              }}
+            >
+              <span>Delete Clip</span>
+              <span class="clip-menu-kbd">Del</span>
+            </button>
+          </div>
+        )}
+      </Show>
+
       <footer class="status-bar">
         <span class="badge ok">{rendererBackend()}</span>
         <span class={`badge ${window.crossOriginIsolated ? "ok" : ""}`}>
@@ -536,7 +659,7 @@ export default function App() {
         <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
         <span>{project.statusText()}</span>
         <div class="spacer" />
-        <span>Space: Play · Enter: RTZ · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+        <span>Space: Play · Enter: RTZ · Del: Delete Clip · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
       </footer>
     </div>
   );
