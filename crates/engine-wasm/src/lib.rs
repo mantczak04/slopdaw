@@ -11,8 +11,12 @@ pub const TELEMETRY_SPECTRUM_POST_OFFSET: usize = TELEMETRY_SPECTRUM_PRE_OFFSET 
 pub const COMP_TELEMETRY_STRIDE: usize = 3;
 pub const COMP_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
 pub const TELEMETRY_COMP_OFFSET: usize = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
-pub const TELEMETRY_LEN: usize =
+pub const AIR_TELEMETRY_STRIDE: usize = 2;
+pub const AIR_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
+pub const TELEMETRY_AIR_OFFSET: usize =
     TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
+pub const TELEMETRY_LEN: usize =
+    TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -355,9 +359,22 @@ pub extern "C" fn engine_set_comp_params(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_fx_order(target_id: u32, comp_before_eq: u32) {
+pub extern "C" fn engine_set_air_params(
+    target_id: u32,
+    enabled: u32,
+    mid_air: f32,
+    high_air: f32,
+    trim_db: f32,
+) {
     if let Some(engine) = state_mut().engine.as_mut() {
-        engine.set_fx_order(target_id as usize, comp_before_eq != 0);
+        engine.set_air_params(target_id as usize, enabled != 0, mid_air, high_air, trim_db);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_fx_order(target_id: u32, packed_order: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_fx_order_packed(target_id as usize, packed_order);
     }
 }
 
@@ -424,4 +441,13 @@ pub extern "C" fn engine_process(num_samples: usize) {
     s.telemetry[m_base] = engine.master_comp.gr_db;
     s.telemetry[m_base + 1] = engine.master_comp.in_vu_db;
     s.telemetry[m_base + 2] = engine.master_comp.out_vu_db;
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_AIR_OFFSET + i * AIR_TELEMETRY_STRIDE;
+        s.telemetry[base] = track.air.mid_energy;
+        s.telemetry[base + 1] = track.air.high_energy;
+    }
+    let ma_base = TELEMETRY_AIR_OFFSET + MASTER_TARGET_ID * AIR_TELEMETRY_STRIDE;
+    s.telemetry[ma_base] = engine.master_air.mid_energy;
+    s.telemetry[ma_base + 1] = engine.master_air.high_energy;
 }

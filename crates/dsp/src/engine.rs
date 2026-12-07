@@ -1,5 +1,6 @@
 use core::f32::consts::TAU;
 
+use crate::air::FreshAirExciter;
 use crate::comp::{AnalogMode, CompMode, OptoCompressor};
 use crate::eq::{EqFilterType, EqSlope, ParametricEq};
 use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
@@ -13,6 +14,54 @@ pub const MONITOR_TRACK_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
+pub const MAX_FX_SLOTS: usize = 3;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FxKind {
+    Eq = 1,
+    Comp = 2,
+    Air = 3,
+}
+
+impl FxKind {
+    #[inline]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Eq),
+            2 => Some(Self::Comp),
+            3 => Some(Self::Air),
+            _ => None,
+        }
+    }
+}
+
+pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] = [FxKind::Eq, FxKind::Comp, FxKind::Air];
+
+#[inline]
+fn unpack_fx_order(packed: u32) -> [FxKind; MAX_FX_SLOTS] {
+    let mut order = DEFAULT_FX_ORDER;
+    let mut len = 0usize;
+    for shift in [0_u32, 8, 16] {
+        let byte = ((packed >> shift) & 0xFF) as u8;
+        if let Some(kind) = FxKind::from_u8(byte)
+            && !order[..len].contains(&kind)
+        {
+            order[len] = kind;
+            len += 1;
+        }
+    }
+    for kind in DEFAULT_FX_ORDER {
+        if len >= MAX_FX_SLOTS {
+            break;
+        }
+        if !order[..len].contains(&kind) {
+            order[len] = kind;
+            len += 1;
+        }
+    }
+    order
+}
 
 /// Stereo planar audio buffer owned off the real-time path.
 #[derive(Clone, Debug)]
@@ -53,7 +102,8 @@ pub struct Track {
     pub clips: Vec<Clip>,
     pub eq: ParametricEq,
     pub comp: OptoCompressor,
-    pub comp_before_eq: bool,
+    pub air: FreshAirExciter,
+    pub fx_order: [FxKind; MAX_FX_SLOTS],
     pub peak_l: f32,
     pub peak_r: f32,
     pub rms_l: f32,
@@ -73,7 +123,8 @@ impl Track {
             clips: Vec::with_capacity(MAX_CLIPS_PER_TRACK),
             eq: ParametricEq::new(),
             comp: OptoCompressor::new(sample_rate),
-            comp_before_eq: false,
+            air: FreshAirExciter::new(sample_rate),
+            fx_order: DEFAULT_FX_ORDER,
             peak_l: 0.0,
             peak_r: 0.0,
             rms_l: 0.0,
@@ -111,7 +162,8 @@ pub struct Engine {
     monitor_track: Option<usize>,
     pub master_eq: ParametricEq,
     pub master_comp: OptoCompressor,
-    pub master_comp_before_eq: bool,
+    pub master_air: FreshAirExciter,
+    pub master_fx_order: [FxKind; MAX_FX_SLOTS],
     pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
     scratch_l: [f32; MAX_BLOCK_SIZE],
@@ -151,7 +203,8 @@ impl Engine {
             monitor_track: None,
             master_eq: ParametricEq::new(),
             master_comp: OptoCompressor::new(sr),
-            master_comp_before_eq: false,
+            master_air: FreshAirExciter::new(sr),
+            master_fx_order: DEFAULT_FX_ORDER,
             analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
             scratch_l: [0.0; MAX_BLOCK_SIZE],
@@ -218,7 +271,8 @@ impl Engine {
                 track.clips.clear();
                 track.eq = ParametricEq::new();
                 track.comp = OptoCompressor::new(self.sample_rate);
-                track.comp_before_eq = false;
+                track.air = FreshAirExciter::new(self.sample_rate);
+                track.fx_order = DEFAULT_FX_ORDER;
                 if self.monitor_track == Some(track_id) {
                     self.monitor_track = None;
                 }
@@ -317,11 +371,33 @@ impl Engine {
         }
     }
 
-    pub fn set_fx_order(&mut self, target_id: usize, comp_before_eq: bool) {
+    fn air_mut(&mut self, target_id: usize) -> Option<&mut FreshAirExciter> {
         if target_id == MASTER_TARGET_ID {
-            self.master_comp_before_eq = comp_before_eq;
+            Some(&mut self.master_air)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| &mut t.air)
+        }
+    }
+
+    pub fn set_air_params(
+        &mut self,
+        target_id: usize,
+        enabled: bool,
+        mid_air: f32,
+        high_air: f32,
+        trim_db: f32,
+    ) {
+        if let Some(air) = self.air_mut(target_id) {
+            air.set_params(enabled, mid_air, high_air, trim_db);
+        }
+    }
+
+    pub fn set_fx_order_packed(&mut self, target_id: usize, packed: u32) {
+        let order = unpack_fx_order(packed);
+        if target_id == MASTER_TARGET_ID {
+            self.master_fx_order = order;
         } else if let Some(track) = self.tracks.get_mut(target_id) {
-            track.comp_before_eq = comp_before_eq;
+            track.fx_order = order;
         }
     }
 
@@ -405,6 +481,7 @@ impl Engine {
                     if idx != mon_idx {
                         track.decay_meters();
                         track.comp.decay_meters();
+                        track.air.decay_meters();
                     }
                 }
                 self.scratch_l[..n].copy_from_slice(&in_l[..n]);
@@ -428,8 +505,10 @@ impl Engine {
             for track in &mut self.tracks {
                 track.decay_meters();
                 track.comp.decay_meters();
+                track.air.decay_meters();
             }
             self.master_comp.decay_meters();
+            self.master_air.decay_meters();
             self.analyzer.decay_silent();
             self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
             self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
@@ -510,35 +589,36 @@ impl Engine {
             0.0
         };
 
-        let run_eq = track.eq.is_processing() && (has_signal || track.eq.has_tail());
-        let run_comp = track.comp.is_processing() && (has_signal || track.comp.has_tail());
-
-        if track.comp_before_eq {
-            if run_comp {
-                track.comp.process_block(scratch_l, scratch_r, sample_rate);
-                has_signal = true;
-            } else {
-                track.comp.decay_meters();
-            }
-        }
-
-        if is_inspected {
-            analyzer.push_pre(scratch_l, scratch_r);
-        }
-        if run_eq {
-            track.eq.process_block(scratch_l, scratch_r, sample_rate);
-            has_signal = true;
-        }
-        if is_inspected {
-            analyzer.push_post(scratch_l, scratch_r);
-        }
-
-        if !track.comp_before_eq {
-            if run_comp {
-                track.comp.process_block(scratch_l, scratch_r, sample_rate);
-                has_signal = true;
-            } else {
-                track.comp.decay_meters();
+        for slot in track.fx_order {
+            match slot {
+                FxKind::Eq => {
+                    if is_inspected {
+                        analyzer.push_pre(scratch_l, scratch_r);
+                    }
+                    if track.eq.is_processing() && (has_signal || track.eq.has_tail()) {
+                        track.eq.process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    }
+                    if is_inspected {
+                        analyzer.push_post(scratch_l, scratch_r);
+                    }
+                }
+                FxKind::Comp => {
+                    if track.comp.is_processing() && (has_signal || track.comp.has_tail()) {
+                        track.comp.process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    } else {
+                        track.comp.decay_meters();
+                    }
+                }
+                FxKind::Air => {
+                    if track.air.is_processing() && (has_signal || track.air.has_tail()) {
+                        track.air.process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    } else {
+                        track.air.decay_meters();
+                    }
+                }
             }
         }
 
@@ -568,31 +648,37 @@ impl Engine {
 
     fn finish_master_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let n = out_l.len();
-        // Master FX chain (Pro-EQ + CLA-2A in chosen order) + spectrum analysis + gain ramp + metering.
+        // Master FX chain in user-chosen slot order + spectrum analysis + gain ramp + metering.
         let inspect_master = self.analyzer.target() == AnalyzerTarget::Master;
-        if self.master_comp_before_eq {
-            if self.master_comp.is_processing() {
-                self.master_comp
-                    .process_block(out_l, out_r, self.sample_rate);
-            } else {
-                self.master_comp.decay_meters();
-            }
-        }
-        if inspect_master {
-            self.analyzer.push_pre(out_l, out_r);
-        }
-        if self.master_eq.is_processing() {
-            self.master_eq.process_block(out_l, out_r, self.sample_rate);
-        }
-        if inspect_master {
-            self.analyzer.push_post(out_l, out_r);
-        }
-        if !self.master_comp_before_eq {
-            if self.master_comp.is_processing() {
-                self.master_comp
-                    .process_block(out_l, out_r, self.sample_rate);
-            } else {
-                self.master_comp.decay_meters();
+        for slot in self.master_fx_order {
+            match slot {
+                FxKind::Eq => {
+                    if inspect_master {
+                        self.analyzer.push_pre(out_l, out_r);
+                    }
+                    if self.master_eq.is_processing() {
+                        self.master_eq.process_block(out_l, out_r, self.sample_rate);
+                    }
+                    if inspect_master {
+                        self.analyzer.push_post(out_l, out_r);
+                    }
+                }
+                FxKind::Comp => {
+                    if self.master_comp.is_processing() {
+                        self.master_comp
+                            .process_block(out_l, out_r, self.sample_rate);
+                    } else {
+                        self.master_comp.decay_meters();
+                    }
+                }
+                FxKind::Air => {
+                    if self.master_air.is_processing() {
+                        self.master_air
+                            .process_block(out_l, out_r, self.sample_rate);
+                    } else {
+                        self.master_air.decay_meters();
+                    }
+                }
             }
         }
         self.analyzer.tick();
@@ -631,6 +717,7 @@ impl Engine {
             if !track.active {
                 track.decay_meters();
                 track.comp.decay_meters();
+                track.air.decay_meters();
                 continue;
             }
 

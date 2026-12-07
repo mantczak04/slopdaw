@@ -1,3 +1,4 @@
+pub mod air;
 pub mod comp;
 pub mod engine;
 pub mod eq;
@@ -5,10 +6,11 @@ pub mod fft;
 pub mod simd;
 pub mod types;
 
+pub use air::FreshAirExciter;
 pub use comp::{AnalogMode, CompMode, OptoCompressor, comp_gain_knob_to_db};
 pub use engine::{
-    ANALYZER_TARGET_NONE, AudioAsset, Clip, Engine, MASTER_TARGET_ID, MAX_ASSETS, MAX_BLOCK_SIZE,
-    MAX_TRACKS, MONITOR_TRACK_NONE, Track,
+    ANALYZER_TARGET_NONE, AudioAsset, Clip, DEFAULT_FX_ORDER, Engine, FxKind, MASTER_TARGET_ID,
+    MAX_ASSETS, MAX_BLOCK_SIZE, MAX_FX_SLOTS, MAX_TRACKS, MONITOR_TRACK_NONE, Track,
 };
 pub use eq::{EQ_SUBBLOCK, EqBand, EqFilterType, EqSlope, MAX_EQ_BANDS, ParametricEq};
 pub use fft::{
@@ -127,7 +129,11 @@ mod tests {
             100.0,
             1.0,
         );
-        engine.set_fx_order(0, true);
+        engine.set_fx_order_packed(
+            0,
+            (FxKind::Comp as u32) | ((FxKind::Eq as u32) << 8) | ((FxKind::Air as u32) << 16),
+        );
+        engine.set_air_params(0, true, 55.0, 65.0, -1.0);
         engine.set_comp_params(
             MASTER_TARGET_ID,
             true,
@@ -138,6 +144,7 @@ mod tests {
             100.0,
             1.0,
         );
+        engine.set_air_params(MASTER_TARGET_ID, true, 30.0, 40.0, 0.0);
 
         engine.set_loop(true, Samples(100), Samples(300));
         engine.set_metronome(true);
@@ -482,6 +489,146 @@ mod tests {
         }
         let avg_dc = (dc_sum / ((blocks - blocks / 2) * MAX_BLOCK_SIZE) as f64).abs();
         assert!(avg_dc < 0.01, "expected DC blocker < 0.01, got {avg_dc:.5}");
+    }
+
+    #[test]
+    fn fresh_air_excites_high_bands_cleanly_without_dc_or_sub_bleed() {
+        let sr = 48_000.0_f32;
+
+        // 1. Flat default (0, 0, 0) is exact unity bypass.
+        let mut flat = FreshAirExciter::new(sr);
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut ref_l = [0.0_f32; MAX_BLOCK_SIZE];
+        for i in 0..MAX_BLOCK_SIZE {
+            let s = (TAU * 1000.0 * (i as f32) / sr).sin() * 0.3;
+            l[i] = s;
+            r[i] = s;
+            ref_l[i] = s;
+        }
+        flat.process_block(&mut l, &mut r, sr);
+        let max_diff = l
+            .iter()
+            .zip(ref_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "expected unity bypass, max_diff={max_diff}"
+        );
+
+        let measure_gain_db =
+            |freq: f32, amp: f32, mid: f32, high: f32, trim_db: f32| -> (f32, FreshAirExciter) {
+                let mut air = FreshAirExciter::new(sr);
+                air.set_params(true, mid, high, trim_db);
+                let total_samples = 16_384;
+                let skip = 8_192;
+                let mut in_sq = 0.0_f64;
+                let mut out_sq = 0.0_f64;
+                let mut idx = 0usize;
+                let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+                let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+                while idx < total_samples {
+                    let n = (total_samples - idx).min(MAX_BLOCK_SIZE);
+                    for i in 0..n {
+                        let s = (TAU * freq * ((idx + i) as f32) / sr).sin() * amp;
+                        bl[i] = s;
+                        br[i] = s;
+                    }
+                    air.process_block(&mut bl[..n], &mut br[..n], sr);
+                    for (i, &out_s) in bl[..n].iter().enumerate() {
+                        if idx + i >= skip {
+                            let s_in = (TAU * freq * ((idx + i) as f32) / sr).sin() * amp;
+                            in_sq += (s_in as f64) * (s_in as f64);
+                            out_sq += (out_s as f64) * (out_s as f64);
+                        }
+                    }
+                    idx += n;
+                }
+                let db = 10.0 * (out_sq / in_sq).log10() as f32;
+                (db, air)
+            };
+
+        // 2. Sub-bass isolation: 100 Hz untouched (< 0.5 dB change).
+        let (sub_db, _) = measure_gain_db(100.0, 0.25, 80.0, 80.0, 0.0);
+        assert!(
+            sub_db.abs() < 0.5,
+            "expected 100 Hz sub untouched, got {sub_db:.2} dB"
+        );
+
+        // 3. Mid Air boost at 3.5 kHz + telemetry energy.
+        let (mid_db, mid_st) = measure_gain_db(3500.0, 0.2, 60.0, 0.0, 0.0);
+        assert!(
+            (2.5..=9.5).contains(&mid_db) && mid_st.mid_energy > 0.02,
+            "expected Mid Air boost in +2.5..+9.5 dB, got {mid_db:.2} dB (energy={:.3})",
+            mid_st.mid_energy
+        );
+
+        // 4. High Air boost at 12 kHz + telemetry energy.
+        let (high_db, high_st) = measure_gain_db(12_000.0, 0.2, 0.0, 60.0, 0.0);
+        assert!(
+            (2.5..=10.5).contains(&high_db) && high_st.high_energy > 0.02,
+            "expected High Air boost in +2.5..+10.5 dB, got {high_db:.2} dB (energy={:.3})",
+            high_st.high_energy
+        );
+
+        // 5. Harmonic synthesis + low DC at 6 kHz.
+        let mut harm = FreshAirExciter::new(sr);
+        harm.set_params(true, 0.0, 80.0, 0.0);
+        let blocks = (sr * 0.4) as usize / MAX_BLOCK_SIZE;
+        let mut dc_sum = 0.0_f64;
+        let mut bl = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut br = [0.0_f32; MAX_BLOCK_SIZE];
+        for b in 0..blocks {
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = (TAU * 6000.0 * ((b * MAX_BLOCK_SIZE + i) as f32) / sr).sin() * 0.35;
+                bl[i] = s;
+                br[i] = s;
+            }
+            harm.process_block(&mut bl, &mut br, sr);
+            for &s in &bl {
+                assert!(s.is_finite() && s.abs() < 4.0);
+                if b >= blocks / 2 {
+                    dc_sum += s as f64;
+                }
+            }
+        }
+        let avg_dc = (dc_sum / ((blocks - blocks / 2) * MAX_BLOCK_SIZE) as f64).abs();
+        assert!(
+            avg_dc < 0.005,
+            "expected low harmonic DC offset (< 0.005), got {avg_dc:.5}"
+        );
+
+        // 6. Dynamic sibilance taming: quiet -30 dBFS 12 kHz gets more dB boost than loud -3 dBFS 12 kHz.
+        let quiet_amp = 10.0_f32.powf(-30.0 / 20.0);
+        let loud_amp = 10.0_f32.powf(-3.0 / 20.0);
+        let (quiet_db, _) = measure_gain_db(12_000.0, quiet_amp, 0.0, 70.0, 0.0);
+        let (loud_db, _) = measure_gain_db(12_000.0, loud_amp, 0.0, 70.0, 0.0);
+        assert!(
+            quiet_db > loud_db + 1.5,
+            "expected dynamic sibilance taming: quiet={quiet_db:.2} dB vs loud={loud_db:.2} dB"
+        );
+
+        // 7. Rapid modulation stability across extreme parameter bounds.
+        let mut mod_air = FreshAirExciter::new(sr);
+        for step in 0..200 {
+            if step % 2 == 0 {
+                mod_air.set_params(true, 0.0, 0.0, -12.0);
+            } else {
+                mod_air.set_params(true, 100.0, 100.0, 12.0);
+            }
+            for i in 0..MAX_BLOCK_SIZE {
+                let s = (TAU * 3000.0 * ((step * MAX_BLOCK_SIZE + i) as f32) / sr).sin() * 0.4;
+                bl[i] = s;
+                br[i] = s;
+            }
+            mod_air.process_block(&mut bl, &mut br, sr);
+            for (&sl, &sr_val) in bl.iter().zip(br.iter()) {
+                assert!(
+                    sl.is_finite() && sr_val.is_finite() && sl.abs() < 8.0 && sr_val.abs() < 8.0
+                );
+            }
+        }
     }
 
     #[test]
