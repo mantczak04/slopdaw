@@ -395,19 +395,18 @@ export function ProEqView(props: ProEqViewProps) {
         {/* Live floating tooltip for hovered / dragged band */}
         <Show when={inspectedBand()}>
           {(b) => {
-            const band = b();
-            const pos = bandPos(band);
-            const leftPx = Math.max(8, Math.min(stageW() - 180, pos.x + 16));
-            const topPx = Math.max(8, Math.min(stageH() - 36, pos.y - 28));
-            const color = BAND_COLORS[band.index % BAND_COLORS.length]!;
+            const pos = () => bandPos(b());
+            const leftPx = () => Math.max(8, Math.min(stageW() - 180, pos().x + 16));
+            const topPx = () => Math.max(8, Math.min(stageH() - 36, pos().y - 28));
+            const color = () => BAND_COLORS[b().index % BAND_COLORS.length]!;
             return (
-              <div class="eq-tooltip" style={{ left: `${leftPx}px`, top: `${topPx}px`, "border-color": color }}>
-                <span class="eq-tip-dot" style={{ background: color }} />
-                <span>{formatFreq(band.freqHz)}</span>
-                <Show when={bandUsesGain(band.filterType)}>
-                  <span>{band.gainDb >= 0 ? `+${band.gainDb.toFixed(1)}` : band.gainDb.toFixed(1)} dB</span>
+              <div class="eq-tooltip" style={{ left: `${leftPx()}px`, top: `${topPx()}px`, "border-color": color() }}>
+                <span class="eq-tip-dot" style={{ background: color() }} />
+                <span>{formatFreq(b().freqHz)}</span>
+                <Show when={bandUsesGain(b().filterType)}>
+                  <span>{b().gainDb >= 0 ? `+${b().gainDb.toFixed(1)}` : b().gainDb.toFixed(1)} dB</span>
                 </Show>
-                <span>Q {band.q.toFixed(2)}</span>
+                <span>Q {b().q.toFixed(2)}</span>
               </div>
             );
           }}
