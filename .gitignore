@@ -1,0 +1,16 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# personal agent overrides
+.claude/settings.local.json
+CLAUDE.local.md
+
+# os / editor
+.DS_Store
+Thumbs.db
+*.swp
+
+# logs
+*.log
