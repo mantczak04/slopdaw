@@ -1,10 +1,12 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { AIR_PRESETS } from "../audio/airPresets";
 import { COMP_PRESETS } from "../audio/compPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
 import { MASTER_TRACK_ID } from "../audio/sab";
 import type { AnalyzerMode } from "../render/EqRenderer";
 import { FX_PLUGIN_CATALOG, type FxPluginId, type ProjectController } from "../state/project";
 import { Cla2aView } from "./Cla2aView";
+import { FreshAirView } from "./FreshAirView";
 import { ProEqView } from "./ProEqView";
 
 export interface FxPanelProps {
@@ -105,6 +107,7 @@ export function FxPanel(props: FxPanelProps) {
         color: "#f5c542",
         eq: props.project.masterEq,
         comp: props.project.masterComp,
+        air: props.project.masterAir,
         fxChain: props.project.masterFxChain(),
       };
     }
@@ -114,6 +117,7 @@ export function FxPanel(props: FxPanelProps) {
       color: track ? track.color : "#38bdf8",
       eq: track?.eq ?? props.project.masterEq,
       comp: track?.comp ?? props.project.masterComp,
+      air: track?.air ?? props.project.masterAir,
       fxChain: track?.fxChain ?? [],
     };
   };
@@ -175,11 +179,21 @@ export function FxPanel(props: FxPanelProps) {
     cleanupWindowAction = onUp;
   };
 
+  const isPluginEnabled = (pluginId: FxPluginId): boolean => {
+    const meta = targetMeta();
+    if (pluginId === "eq") return meta.eq.enabled;
+    if (pluginId === "comp") return meta.comp.enabled;
+    return meta.air.enabled;
+  };
+
   const togglePluginEnabled = (pluginId: FxPluginId) => {
+    const next = !isPluginEnabled(pluginId);
     if (pluginId === "eq") {
-      props.project.setEqEnabled(props.targetId, !targetMeta().eq.enabled);
+      props.project.setEqEnabled(props.targetId, next);
+    } else if (pluginId === "comp") {
+      props.project.setCompParams(props.targetId, { enabled: next });
     } else {
-      props.project.setCompParams(props.targetId, { enabled: !targetMeta().comp.enabled });
+      props.project.setAirParams(props.targetId, { enabled: next });
     }
   };
 
@@ -229,8 +243,7 @@ export function FxPanel(props: FxPanelProps) {
             >
               <For each={targetMeta().fxChain}>
                 {(pluginId, idx) => {
-                  const isEq = pluginId === "eq";
-                  const isOn = () => (isEq ? targetMeta().eq.enabled : targetMeta().comp.enabled);
+                  const isOn = () => isPluginEnabled(pluginId);
                   const label = pluginName(pluginId);
                   return (
                     <div
@@ -341,14 +354,13 @@ export function FxPanel(props: FxPanelProps) {
             fallback={
               <div class="fx-empty-pane">
                 <strong>No FX plugins loaded on {targetMeta().name}</strong>
-                <span>Click "+ Add Plugin" on the left to insert Pro-EQ or CLA-2A.</span>
+                <span>Click "+ Add Plugin" on the left to insert Pro-EQ, CLA-2A, or Fresh Air.</span>
               </div>
             }
           >
             {(pluginAccessor) => {
               const pluginId = () => pluginAccessor();
-              const isEq = () => pluginId() === "eq";
-              const isOn = () => (isEq() ? targetMeta().eq.enabled : targetMeta().comp.enabled);
+              const isOn = () => isPluginEnabled(pluginId());
               const slotNum = () => targetMeta().fxChain.indexOf(pluginId()) + 1;
 
               return (
@@ -363,127 +375,161 @@ export function FxPanel(props: FxPanelProps) {
                       <span>{pluginName(pluginId())}</span>
                     </div>
 
-                    <Show
-                      when={isEq()}
-                      fallback={
-                        <>
-                          <select
-                            class="fx-select"
-                            aria-label="CLA-2A Preset"
-                            value=""
-                            onChange={(e) => {
-                              const val = e.currentTarget.value;
-                              if (val) {
-                                props.project.applyCompPreset(props.targetId, val);
-                                e.currentTarget.value = "";
-                                e.currentTarget.blur();
-                              }
-                            }}
-                          >
-                            <option value="" disabled>
-                              Presets...
-                            </option>
-                            <For each={COMP_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-                          </select>
+                    <Switch>
+                      <Match when={pluginId() === "eq"}>
+                        <select
+                          class="fx-select"
+                          aria-label="EQ Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyEqPreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={EQ_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
 
-                          <div class="spacer" />
+                        <div class="fx-seg-group" title="Spectrum Analyzer Mode">
+                          <For each={ANALYZER_MODES}>
+                            {(m) => (
+                              <button
+                                class={`fx-seg-btn ${analyzerMode() === m.id ? "active" : ""}`}
+                                onClick={() => setAnalyzerMode(m.id)}
+                              >
+                                {m.label}
+                              </button>
+                            )}
+                          </For>
+                        </div>
 
-                          <span class="fx-slot-badge">
-                            Slot {slotNum()} of {targetMeta().fxChain.length}
+                        <div class="fx-seg-group" title="Display dB Range">
+                          <For each={DB_RANGES}>
+                            {(r) => (
+                              <button
+                                class={`fx-seg-btn ${rangeDb() === r ? "active" : ""}`}
+                                onClick={() => setRangeDb(r)}
+                              >
+                                ±{r}
+                              </button>
+                            )}
+                          </For>
+                        </div>
+
+                        <div class="spacer" />
+
+                        <div class="fx-output-gain" title="EQ Output Trim (double-click to reset)">
+                          <span class="fx-out-label">OUT</span>
+                          <input
+                            class="slider-sm"
+                            type="range"
+                            min="-24"
+                            max="24"
+                            step="0.5"
+                            value={targetMeta().eq.outputGainDb}
+                            onInput={(e) =>
+                              props.project.setEqOutputGainDb(props.targetId, Number.parseFloat(e.currentTarget.value))
+                            }
+                            onDblClick={() => props.project.setEqOutputGainDb(props.targetId, 0)}
+                          />
+                          <span class="control-val">
+                            {targetMeta().eq.outputGainDb >= 0
+                              ? `+${targetMeta().eq.outputGainDb.toFixed(1)}`
+                              : targetMeta().eq.outputGainDb.toFixed(1)}
                           </span>
-                        </>
-                      }
-                    >
-                      <select
-                        class="fx-select"
-                        aria-label="EQ Preset"
-                        value=""
-                        onChange={(e) => {
-                          const val = e.currentTarget.value;
-                          if (val) {
-                            props.project.applyEqPreset(props.targetId, val);
-                            e.currentTarget.value = "";
-                            e.currentTarget.blur();
-                          }
-                        }}
-                      >
-                        <option value="" disabled>
-                          Presets...
-                        </option>
-                        <For each={EQ_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-                      </select>
+                        </div>
+                      </Match>
 
-                      <div class="fx-seg-group" title="Spectrum Analyzer Mode">
-                        <For each={ANALYZER_MODES}>
-                          {(m) => (
-                            <button
-                              class={`fx-seg-btn ${analyzerMode() === m.id ? "active" : ""}`}
-                              onClick={() => setAnalyzerMode(m.id)}
-                            >
-                              {m.label}
-                            </button>
-                          )}
-                        </For>
-                      </div>
+                      <Match when={pluginId() === "comp"}>
+                        <select
+                          class="fx-select"
+                          aria-label="CLA-2A Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyCompPreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={COMP_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
 
-                      <div class="fx-seg-group" title="Display dB Range">
-                        <For each={DB_RANGES}>
-                          {(r) => (
-                            <button
-                              class={`fx-seg-btn ${rangeDb() === r ? "active" : ""}`}
-                              onClick={() => setRangeDb(r)}
-                            >
-                              ±{r}
-                            </button>
-                          )}
-                        </For>
-                      </div>
+                        <div class="spacer" />
 
-                      <div class="spacer" />
-
-                      <div class="fx-output-gain" title="EQ Output Trim (double-click to reset)">
-                        <span class="fx-out-label">OUT</span>
-                        <input
-                          class="slider-sm"
-                          type="range"
-                          min="-24"
-                          max="24"
-                          step="0.5"
-                          value={targetMeta().eq.outputGainDb}
-                          onInput={(e) =>
-                            props.project.setEqOutputGainDb(props.targetId, Number.parseFloat(e.currentTarget.value))
-                          }
-                          onDblClick={() => props.project.setEqOutputGainDb(props.targetId, 0)}
-                        />
-                        <span class="control-val">
-                          {targetMeta().eq.outputGainDb >= 0
-                            ? `+${targetMeta().eq.outputGainDb.toFixed(1)}`
-                            : targetMeta().eq.outputGainDb.toFixed(1)}
+                        <span class="fx-slot-badge">
+                          Slot {slotNum()} of {targetMeta().fxChain.length}
                         </span>
-                      </div>
-                    </Show>
+                      </Match>
+
+                      <Match when={pluginId() === "air"}>
+                        <select
+                          class="fx-select"
+                          aria-label="Fresh Air Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyAirPreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={AIR_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
+
+                        <div class="spacer" />
+
+                        <span class="fx-slot-badge">
+                          Slot {slotNum()} of {targetMeta().fxChain.length}
+                        </span>
+                      </Match>
+                    </Switch>
                   </header>
 
-                  <Show
-                    when={isEq()}
-                    fallback={
+                  <Switch>
+                    <Match when={pluginId() === "eq"}>
+                      <ProEqView
+                        project={props.project}
+                        targetId={props.targetId}
+                        eq={targetMeta().eq}
+                        rangeDb={rangeDb()}
+                        analyzerMode={props.isFocused ? analyzerMode() : "off"}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    </Match>
+                    <Match when={pluginId() === "comp"}>
                       <Cla2aView
                         project={props.project}
                         targetId={props.targetId}
                         comp={targetMeta().comp}
                         onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
                       />
-                    }
-                  >
-                    <ProEqView
-                      project={props.project}
-                      targetId={props.targetId}
-                      eq={targetMeta().eq}
-                      rangeDb={rangeDb()}
-                      analyzerMode={props.isFocused ? analyzerMode() : "off"}
-                      onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
-                    />
-                  </Show>
+                    </Match>
+                    <Match when={pluginId() === "air"}>
+                      <FreshAirView
+                        project={props.project}
+                        targetId={props.targetId}
+                        air={targetMeta().air}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    </Match>
+                  </Switch>
                 </>
               );
             }}

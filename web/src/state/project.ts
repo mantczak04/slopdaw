@@ -6,6 +6,7 @@ import {
   type MicChannelMode,
   type MicDeviceInfo,
 } from "../audio/AudioEngineClient";
+import { AIR_PRESETS, createDefaultAirState, type TrackAirState } from "../audio/airPresets";
 import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
 import {
   createDefaultEqState,
@@ -33,7 +34,7 @@ export interface EqBandSelection extends Selectable {
   readonly bandIdx: number;
 }
 
-export type FxPluginId = "eq" | "comp";
+export type FxPluginId = "eq" | "comp" | "air";
 
 export interface FxPluginCatalogItem {
   readonly id: FxPluginId;
@@ -45,7 +46,26 @@ export interface FxPluginCatalogItem {
 export const FX_PLUGIN_CATALOG: readonly FxPluginCatalogItem[] = [
   { id: "eq", name: "Pro-EQ", category: "EQ", description: "8-Band Parametric EQ & Live FFT" },
   { id: "comp", name: "CLA-2A", category: "Dynamics", description: "Optical Leveling Amplifier" },
+  { id: "air", name: "Fresh Air", category: "Exciter", description: "Dynamic Mid & High-Frequency Air Exciter" },
 ];
+
+const FX_CODE: Record<FxPluginId, number> = {
+  eq: 1,
+  comp: 2,
+  air: 3,
+};
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["eq", "comp", "air"];
+
+function packFxOrder(chain: readonly FxPluginId[]): number {
+  const ordered: FxPluginId[] = [];
+  for (const id of chain) {
+    if (!ordered.includes(id)) ordered.push(id);
+  }
+  for (const id of FX_DEFAULT_IDS) {
+    if (!ordered.includes(id)) ordered.push(id);
+  }
+  return (FX_CODE[ordered[0]!] ?? 1) | ((FX_CODE[ordered[1]!] ?? 2) << 8) | ((FX_CODE[ordered[2]!] ?? 3) << 16);
+}
 
 export interface FxSlotSelection extends Selectable {
   readonly kind: "fx-slot";
@@ -77,6 +97,7 @@ export interface TrackState {
   clips: ClipState[];
   eq: TrackEqState;
   comp: TrackCompState;
+  air: TrackAirState;
   fxChain: FxPluginId[];
 }
 
@@ -112,6 +133,9 @@ export class ProjectController {
 
   readonly masterComp: TrackCompState;
   private readonly setMasterComp: SetStoreFunction<TrackCompState>;
+
+  readonly masterAir: TrackAirState;
+  private readonly setMasterAir: SetStoreFunction<TrackAirState>;
 
   readonly masterFxChain: () => readonly FxPluginId[];
   private readonly setMasterFxChain: (v: readonly FxPluginId[]) => void;
@@ -182,6 +206,7 @@ export class ProjectController {
         clips: [],
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
+        air: { ...createDefaultAirState(), enabled: false },
         fxChain: [],
       },
       {
@@ -196,6 +221,7 @@ export class ProjectController {
         clips: [],
         eq: { ...createDefaultEqState(), enabled: false },
         comp: { ...createDefaultCompState(), enabled: false },
+        air: { ...createDefaultAirState(), enabled: false },
         fxChain: [],
       },
     ]);
@@ -212,6 +238,13 @@ export class ProjectController {
     });
     this.masterComp = masterComp;
     this.setMasterComp = setMasterComp;
+
+    const [masterAir, setMasterAir] = createStore<TrackAirState>({
+      ...createDefaultAirState(),
+      enabled: false,
+    });
+    this.masterAir = masterAir;
+    this.setMasterAir = setMasterAir;
 
     const [masterFxChain, setMasterFxChain] = createSignal<readonly FxPluginId[]>([]);
     this.masterFxChain = masterFxChain;
@@ -328,15 +361,8 @@ export class ProjectController {
     }
   }
 
-  private computeCompBeforeEq(chain: readonly FxPluginId[]): boolean {
-    const compIdx = chain.indexOf("comp");
-    const eqIdx = chain.indexOf("eq");
-    return compIdx !== -1 && eqIdx !== -1 && compIdx < eqIdx;
-  }
-
-  private syncCompToEngine(targetId: number, comp: TrackCompState, compBeforeEq: boolean): void {
-    const c = this.audio.commands;
-    c.setCompParams(
+  private syncCompToEngine(targetId: number, comp: TrackCompState): void {
+    this.audio.commands.setCompParams(
       targetId,
       comp.enabled,
       comp.mode,
@@ -346,7 +372,10 @@ export class ProjectController {
       comp.hiFreq,
       comp.mix * 0.01,
     );
-    c.setFxOrder(targetId, compBeforeEq);
+  }
+
+  private syncAirToEngine(targetId: number, air: TrackAirState): void {
+    this.audio.commands.setAirParams(targetId, air.enabled, air.midAir, air.highAir, air.trimDb);
   }
 
   private syncAllToEngine(): void {
@@ -356,7 +385,9 @@ export class ProjectController {
     c.setMetronome(this.metronome());
     c.setMasterGainDb(this.masterGainDb());
     this.syncEqToEngine(MASTER_TRACK_ID, this.masterEq);
-    this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp, this.computeCompBeforeEq(this.masterFxChain()));
+    this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp);
+    this.syncAirToEngine(MASTER_TRACK_ID, this.masterAir);
+    c.setFxOrder(MASTER_TRACK_ID, packFxOrder(this.masterFxChain()));
     for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
       c.setTrackGainDb(t.id, t.gainDb);
@@ -364,7 +395,9 @@ export class ProjectController {
       c.setTrackMute(t.id, t.muted);
       c.setTrackSolo(t.id, t.solo);
       this.syncEqToEngine(t.id, t.eq);
-      this.syncCompToEngine(t.id, t.comp, this.computeCompBeforeEq(t.fxChain));
+      this.syncCompToEngine(t.id, t.comp);
+      this.syncAirToEngine(t.id, t.air);
+      c.setFxOrder(t.id, packFxOrder(t.fxChain));
       for (const clip of t.clips) {
         c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
       }
@@ -659,6 +692,7 @@ export class ProjectController {
       clips: [],
       eq: { ...createDefaultEqState(), enabled: false },
       comp: { ...createDefaultCompState(), enabled: false },
+      air: { ...createDefaultAirState(), enabled: false },
       fxChain: [],
     };
     this.setTracks(this.tracks.length, track);
@@ -666,7 +700,9 @@ export class ProjectController {
     this.audio.commands.setTrackGainDb(id, 0);
     this.audio.commands.setTrackPan(id, 0);
     this.audio.commands.setEqEnabled(id, false);
-    this.syncCompToEngine(id, track.comp, false);
+    this.syncCompToEngine(id, track.comp);
+    this.syncAirToEngine(id, track.air);
+    this.audio.commands.setFxOrder(id, packFxOrder(track.fxChain));
     return id;
   }
 
@@ -812,13 +848,23 @@ export class ProjectController {
     return this.tracks.find((t) => t.id === targetId)?.comp;
   }
 
+  getAirState(targetId: number): TrackAirState | undefined {
+    if (targetId === MASTER_TRACK_ID) return this.masterAir;
+    return this.tracks.find((t) => t.id === targetId)?.air;
+  }
+
   getFxChain(targetId: number): readonly FxPluginId[] {
     if (targetId === MASTER_TRACK_ID) return this.masterFxChain();
     return this.tracks.find((t) => t.id === targetId)?.fxChain ?? [];
   }
 
-  hasActiveFx(chain: readonly FxPluginId[], eq: TrackEqState, comp: TrackCompState): boolean {
-    return chain.some((p) => (p === "eq" ? eq.enabled : comp.enabled));
+  hasActiveFx(
+    chain: readonly FxPluginId[],
+    eq: TrackEqState,
+    comp: TrackCompState,
+    air: TrackAirState,
+  ): boolean {
+    return chain.some((p) => (p === "eq" ? eq.enabled : p === "comp" ? comp.enabled : air.enabled));
   }
 
   isFxSlotSelected(targetId: number, pluginId: FxPluginId): boolean {
@@ -846,7 +892,7 @@ export class ProjectController {
     } else {
       this.setTracks((t) => t.id === targetId, "fxChain", chain);
     }
-    this.audio.commands.setFxOrder(targetId, this.computeCompBeforeEq(chain));
+    this.audio.commands.setFxOrder(targetId, packFxOrder(chain));
   }
 
   private resetEqDisabled(targetId: number, enabled: boolean): void {
@@ -893,14 +939,26 @@ export class ProjectController {
     );
   }
 
+  private resetAirState(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultAirState(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterAir(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "air", fresh);
+    }
+    this.audio.commands.setAirParams(targetId, fresh.enabled, fresh.midAir, fresh.highAir, fresh.trimDb);
+  }
+
   addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (chain.includes(pluginId)) return false;
     const nextChain: FxPluginId[] = [...chain, pluginId];
     if (pluginId === "eq") {
       this.resetEqDisabled(targetId, true);
-    } else {
+    } else if (pluginId === "comp") {
       this.resetCompState(targetId, true);
+    } else {
+      this.resetAirState(targetId, true);
     }
     this.setFxChain(targetId, nextChain);
     const meta = FX_PLUGIN_CATALOG.find((p) => p.id === pluginId);
@@ -914,8 +972,10 @@ export class ProjectController {
     const nextChain = chain.filter((id) => id !== pluginId);
     if (pluginId === "eq") {
       this.resetEqDisabled(targetId, false);
-    } else {
+    } else if (pluginId === "comp") {
       this.resetCompState(targetId, false);
+    } else {
+      this.resetAirState(targetId, false);
     }
     this.setFxChain(targetId, nextChain);
     this.selection.clearWhere(
@@ -972,6 +1032,39 @@ export class ProjectController {
     const preset = COMP_PRESETS.find((p) => p.name === presetName);
     if (!preset) return;
     this.setCompParams(targetId, { enabled: true, ...preset.state });
+  }
+
+  setAirParams(targetId: number, patch: Partial<TrackAirState>): void {
+    const cur = this.getAirState(targetId);
+    if (!cur) return;
+    const clampPct = (v: number) => Math.max(0, Math.min(100, Math.round(v * 10) / 10));
+    const clampTrim = (v: number) => Math.max(-12, Math.min(12, Math.round(v * 10) / 10));
+    const next: TrackAirState = {
+      enabled: patch.enabled ?? cur.enabled,
+      midAir: clampPct(patch.midAir ?? cur.midAir),
+      highAir: clampPct(patch.highAir ?? cur.highAir),
+      trimDb: clampTrim(patch.trimDb ?? cur.trimDb),
+      linked: patch.linked ?? cur.linked,
+    };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterAir(next);
+    } else {
+      this.setTracks((t) => t.id === targetId, "air", next);
+    }
+    if (
+      patch.enabled !== undefined ||
+      patch.midAir !== undefined ||
+      patch.highAir !== undefined ||
+      patch.trimDb !== undefined
+    ) {
+      this.audio.commands.setAirParams(targetId, next.enabled, next.midAir, next.highAir, next.trimDb);
+    }
+  }
+
+  applyAirPreset(targetId: number, presetName: string): void {
+    const preset = AIR_PRESETS.find((p) => p.name === presetName);
+    if (!preset) return;
+    this.setAirParams(targetId, { enabled: true, ...preset.state });
   }
 
   setEqEnabled(targetId: number, enabled: boolean): void {

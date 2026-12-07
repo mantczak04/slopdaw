@@ -9,7 +9,10 @@ export const TELEMETRY_SPECTRUM_POST_OFFSET = TELEMETRY_SPECTRUM_PRE_OFFSET + SP
 export const COMP_TELEMETRY_STRIDE = 3;
 export const COMP_TELEMETRY_TARGETS = MAX_TRACKS + 1;
 export const TELEMETRY_COMP_OFFSET = TELEMETRY_SPECTRUM_POST_OFFSET + SPECTRUM_BINS;
-export const WASM_TELEMETRY_LEN = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
+export const AIR_TELEMETRY_STRIDE = 2;
+export const AIR_TELEMETRY_TARGETS = MAX_TRACKS + 1;
+export const TELEMETRY_AIR_OFFSET = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGETS * COMP_TELEMETRY_STRIDE;
+export const WASM_TELEMETRY_LEN = TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
 export const TELEMETRY_MIC_OFFSET = WASM_TELEMETRY_LEN;
 export const TELEMETRY_LEN = TELEMETRY_MIC_OFFSET + 3; // [micPeakL, micPeakR, micClipped]
 
@@ -44,6 +47,7 @@ export const enum CmdKind {
   SetMonitorTrack = 20,
   SetMicConfig = 21,
   SetRecording = 22,
+  SetAirParams = 23,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -89,6 +93,16 @@ export function readTelemetryCompInVu(view: Float32Array, targetId: number): num
 export function readTelemetryCompOutVu(view: Float32Array, targetId: number): number {
   const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
   return view[TELEMETRY_COMP_OFFSET + idx * COMP_TELEMETRY_STRIDE + 2] ?? -24;
+}
+
+export function readTelemetryAirMid(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_AIR_OFFSET + idx * AIR_TELEMETRY_STRIDE] ?? 0;
+}
+
+export function readTelemetryAirHigh(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_AIR_OFFSET + idx * AIR_TELEMETRY_STRIDE + 1] ?? 0;
 }
 
 export function readTelemetryMicPeakL(view: Float32Array): number {
@@ -324,11 +338,28 @@ export class CommandRingWriter {
     });
   }
 
-  setFxOrder(targetId: number, compBeforeEq: boolean): void {
+  setAirParams(
+    targetId: number,
+    enabled: boolean,
+    midAir: number,
+    highAir: number,
+    trimDb: number,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetAirParams;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = enabled ? 1 : 0;
+      f[b + 3] = midAir;
+      f[b + 4] = highAir;
+      f[b + 5] = trimDb;
+    });
+  }
+
+  setFxOrder(targetId: number, packedOrder: number): void {
     this.push((b, u) => {
       u[b] = CmdKind.SetFxOrder;
       u[b + 1] = targetId >>> 0;
-      u[b + 2] = compBeforeEq ? 1 : 0;
+      u[b + 2] = packedOrder >>> 0;
     });
   }
 

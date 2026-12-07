@@ -75,7 +75,14 @@ interface EngineWasmExports {
     hiFreq: number,
     mix: number,
   ): void;
-  engine_set_fx_order(targetId: number, compBeforeEq: number): void;
+  engine_set_fx_order(targetId: number, packedOrder: number): void;
+  engine_set_air_params(
+    targetId: number,
+    enabled: number,
+    midAir: number,
+    highAir: number,
+    trimDb: number,
+  ): void;
   engine_set_monitor_track(trackId: number): void;
   engine_process(numSamples: number): void;
 }
@@ -257,6 +264,15 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
         break;
       case CmdKind.SetFxOrder:
         w.engine_set_fx_order(u[b + 1] ?? 0, u[b + 2] ?? 0);
+        break;
+      case CmdKind.SetAirParams:
+        w.engine_set_air_params(
+          u[b + 1] ?? 0,
+          u[b + 2] ?? 1,
+          f[b + 3] ?? 0,
+          f[b + 4] ?? 0,
+          f[b + 5] ?? 0,
+        );
         break;
       case CmdKind.SetMonitorTrack:
         w.engine_set_monitor_track(u[b + 1] ?? 0xffff);
