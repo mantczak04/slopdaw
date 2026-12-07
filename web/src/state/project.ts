@@ -57,8 +57,11 @@ export class ProjectController {
   readonly masterEq: TrackEqState;
   private readonly setMasterEq: SetStoreFunction<TrackEqState>;
 
-  readonly fxOpenTarget: () => number | null;
-  private readonly setFxOpenTarget: (v: number | null) => void;
+  readonly openFxTargets: () => readonly number[];
+  private readonly setOpenFxTargets: (v: readonly number[]) => void;
+
+  readonly fxZOrder: () => readonly number[];
+  private readonly setFxZOrder: (v: readonly number[]) => void;
 
   readonly bpm: () => number;
   private readonly setBpmSignal: (v: number) => void;
@@ -115,9 +118,13 @@ export class ProjectController {
     this.masterEq = masterEq;
     this.setMasterEq = setMasterEq;
 
-    const [fxOpenTarget, setFxOpenTarget] = createSignal<number | null>(null);
-    this.fxOpenTarget = fxOpenTarget;
-    this.setFxOpenTarget = setFxOpenTarget;
+    const [openFxTargets, setOpenFxTargets] = createSignal<readonly number[]>([]);
+    this.openFxTargets = openFxTargets;
+    this.setOpenFxTargets = setOpenFxTargets;
+
+    const [fxZOrder, setFxZOrder] = createSignal<readonly number[]>([]);
+    this.fxZOrder = fxZOrder;
+    this.setFxZOrder = setFxZOrder;
 
     const [bpm, setBpm] = createSignal(120);
     this.bpm = bpm;
@@ -200,8 +207,8 @@ export class ProjectController {
         c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
       }
     }
-    const open = this.fxOpenTarget();
-    c.setAnalyzerTarget(open ?? ANALYZER_NONE);
+    const front = this.focusedFxTarget();
+    c.setAnalyzerTarget(front ?? ANALYZER_NONE);
   }
 
   async togglePlay(): Promise<void> {
@@ -283,28 +290,61 @@ export class ProjectController {
   }
 
   removeTrack(trackId: number): void {
-    if (this.fxOpenTarget() === trackId) {
-      this.closeFx();
-    }
+    this.closeFx(trackId);
     this.setTracks((prev) => prev.filter((t) => t.id !== trackId));
     this.audio.commands.setTrackActive(trackId, false);
   }
 
+  focusedFxTarget(): number | null {
+    const z = this.fxZOrder();
+    return z.length > 0 ? z[z.length - 1]! : null;
+  }
+
+  isFxOpen(targetId: number): boolean {
+    return this.openFxTargets().includes(targetId);
+  }
+
+  getFxZIndex(targetId: number): number {
+    const idx = this.fxZOrder().indexOf(targetId);
+    return idx >= 0 ? 40 + idx : 40;
+  }
+
   openFx(targetId: number): void {
-    this.setFxOpenTarget(targetId);
+    if (!this.openFxTargets().includes(targetId)) {
+      this.setOpenFxTargets([...this.openFxTargets(), targetId]);
+    }
+    const z = this.fxZOrder();
+    if (z[z.length - 1] !== targetId) {
+      this.setFxZOrder([...z.filter((id) => id !== targetId), targetId]);
+      this.audio.commands.setAnalyzerTarget(targetId);
+    }
+  }
+
+  focusFx(targetId: number): void {
+    const z = this.fxZOrder();
+    if (!this.openFxTargets().includes(targetId) || z[z.length - 1] === targetId) return;
+    this.setFxZOrder([...z.filter((id) => id !== targetId), targetId]);
     this.audio.commands.setAnalyzerTarget(targetId);
   }
 
-  closeFx(): void {
-    this.setFxOpenTarget(null);
-    this.audio.commands.setAnalyzerTarget(ANALYZER_NONE);
+  closeFx(targetId?: number): void {
+    const target = targetId ?? this.focusedFxTarget();
+    if (target === null) return;
+    if (!this.openFxTargets().includes(target)) return;
+    this.setOpenFxTargets(this.openFxTargets().filter((id) => id !== target));
+    const nextZ = this.fxZOrder().filter((id) => id !== target);
+    this.setFxZOrder(nextZ);
+    const nextFront = nextZ.length > 0 ? nextZ[nextZ.length - 1]! : ANALYZER_NONE;
+    this.audio.commands.setAnalyzerTarget(nextFront);
   }
 
   toggleFx(targetId: number): void {
-    if (this.fxOpenTarget() === targetId) {
-      this.closeFx();
-    } else {
+    if (!this.isFxOpen(targetId)) {
       this.openFx(targetId);
+    } else if (this.focusedFxTarget() !== targetId) {
+      this.focusFx(targetId);
+    } else {
+      this.closeFx(targetId);
     }
   }
 

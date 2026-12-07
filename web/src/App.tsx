@@ -45,7 +45,7 @@ export default function App() {
 
   let dragClip: { trackId: number; clip: ClipState; startMouseX: number; origStartSample: number } | null = null;
   let scrubbingRuler = false;
-  let eqRenderTick: (() => void) | null = null;
+  const eqRenderTicks = new Map<number, () => void>();
 
   const hasAnyClips = createMemo(() => project.tracks.some((t) => t.clips.length > 0));
 
@@ -132,7 +132,9 @@ export default function App() {
         (assetId) => project.assets.get(assetId)?.peaks,
       );
 
-      eqRenderTick?.();
+      for (const tick of eqRenderTicks.values()) {
+        tick();
+      }
 
       rafId = requestAnimationFrame(frame);
     };
@@ -150,7 +152,7 @@ export default function App() {
         project.toggleLoop();
       } else if (e.key === "c" || e.key === "C") {
         project.toggleMetronome();
-      } else if (e.key === "Escape" && project.fxOpenTarget() !== null) {
+      } else if (e.key === "Escape" && project.focusedFxTarget() !== null) {
         project.closeFx();
       }
     };
@@ -338,7 +340,7 @@ export default function App() {
         <div class="master-strip">
           <button
             class={`mini-btn fx-btn ${project.hasActiveEq(project.masterEq) ? "fx-has-active" : ""} ${
-              project.fxOpenTarget() === MASTER_TRACK_ID ? "fx-open" : ""
+              project.isFxOpen(MASTER_TRACK_ID) ? "fx-open" : ""
             }`}
             title="Master Bus FX (Pro-EQ)"
             onClick={() => project.toggleFx(MASTER_TRACK_ID)}
@@ -386,7 +388,7 @@ export default function App() {
                   />
                   <button
                     class={`mini-btn fx-btn ${project.hasActiveEq(track.eq) ? "fx-has-active" : ""} ${
-                      project.fxOpenTarget() === track.id ? "fx-open" : ""
+                      project.isFxOpen(track.id) ? "fx-open" : ""
                     }`}
                     title="Track FX (Pro-EQ)"
                     onClick={() => project.toggleFx(track.id)}
@@ -510,15 +512,21 @@ export default function App() {
         </section>
       </div>
 
-      <Show when={project.fxOpenTarget() !== null}>
-        <FxPanel
-          project={project}
-          targetId={project.fxOpenTarget()!}
-          onRegisterRenderTick={(tick) => {
-            eqRenderTick = tick;
-          }}
-        />
-      </Show>
+      <For each={project.openFxTargets()}>
+        {(targetId, index) => (
+          <FxPanel
+            project={project}
+            targetId={targetId}
+            zIndex={project.getFxZIndex(targetId)}
+            isFocused={project.focusedFxTarget() === targetId}
+            cascadeIndex={index()}
+            onRegisterRenderTick={(id, tick) => {
+              if (tick) eqRenderTicks.set(id, tick);
+              else eqRenderTicks.delete(id);
+            }}
+          />
+        )}
+      </For>
 
       <footer class="status-bar">
         <span class="badge ok">{rendererBackend()}</span>

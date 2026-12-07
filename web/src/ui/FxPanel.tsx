@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { EQ_PRESETS } from "../audio/eqMath";
 import { MASTER_TRACK_ID } from "../audio/sab";
 import type { AnalyzerMode } from "../render/EqRenderer";
@@ -8,7 +8,10 @@ import { ProEqView } from "./ProEqView";
 export interface FxPanelProps {
   project: ProjectController;
   targetId: number;
-  onRegisterRenderTick: (tick: (() => void) | null) => void;
+  zIndex: number;
+  isFocused: boolean;
+  cascadeIndex: number;
+  onRegisterRenderTick: (targetId: number, tick: (() => void) | null) => void;
 }
 
 const DB_RANGES = [12, 24, 30] as const;
@@ -19,10 +22,53 @@ const ANALYZER_MODES: readonly { id: AnalyzerMode; label: string }[] = [
   { id: "off", label: "Off" },
 ];
 
+const MIN_WIN_W = 620;
+const MIN_WIN_H = 310;
+
+function clampPos(x: number, y: number, w: number, h: number): [number, number] {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 720;
+  const clampedX = Math.max(120 - w, Math.min(vw - 120, x));
+  const clampedY = Math.max(4, Math.min(vh - Math.min(36, h), y));
+  return [clampedX, clampedY];
+}
+
 export function FxPanel(props: FxPanelProps) {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 720;
+  const initW = Math.min(860, Math.max(MIN_WIN_W, vw - 48));
+  const initH = Math.min(430, Math.max(MIN_WIN_H, vh - 96));
+  const cascade = (props.cascadeIndex % 6) * 28;
+  const initX = Math.max(12, Math.min(vw - initW - 12, Math.round((vw - initW) * 0.55) + cascade));
+  const initY = Math.max(54, Math.min(vh - initH - 32, Math.round((vh - initH) * 0.45) + cascade));
+
+  const [winX, setWinX] = createSignal(initX);
+  const [winY, setWinY] = createSignal(initY);
+  const [winW, setWinW] = createSignal(initW);
+  const [winH, setWinH] = createSignal(initH);
+
   const [rangeDb, setRangeDb] = createSignal<number>(12);
   const [analyzerMode, setAnalyzerMode] = createSignal<AnalyzerMode>("both");
   const [selectedBandIdx, setSelectedBandIdx] = createSignal<number | null>(null);
+
+  let cleanupWindowAction: (() => void) | null = null;
+
+  onMount(() => {
+    const onResize = () => {
+      const nextW = Math.min(winW(), Math.max(MIN_WIN_W, window.innerWidth - 16));
+      const nextH = Math.min(winH(), Math.max(MIN_WIN_H, window.innerHeight - 16));
+      setWinW(nextW);
+      setWinH(nextH);
+      const [cx, cy] = clampPos(winX(), winY(), nextW, nextH);
+      setWinX(cx);
+      setWinY(cy);
+    };
+    window.addEventListener("resize", onResize);
+    onCleanup(() => {
+      window.removeEventListener("resize", onResize);
+      cleanupWindowAction?.();
+    });
+  });
 
   const targetMeta = () => {
     if (props.targetId === MASTER_TRACK_ID) {
@@ -36,14 +82,87 @@ export function FxPanel(props: FxPanelProps) {
     };
   };
 
+  const handleTitleMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    props.project.focusFx(props.targetId);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = winX();
+    const origY = winY();
+
+    const onMove = (ev: MouseEvent) => {
+      const [cx, cy] = clampPos(origX + (ev.clientX - startX), origY + (ev.clientY - startY), winW(), winH());
+      setWinX(cx);
+      setWinY(cy);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      cleanupWindowAction = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    cleanupWindowAction = onUp;
+  };
+
+  const handleResizeMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    props.project.focusFx(props.targetId);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = winW();
+    const origH = winH();
+
+    const onMove = (ev: MouseEvent) => {
+      const maxW = Math.max(MIN_WIN_W, window.innerWidth - winX() - 8);
+      const maxH = Math.max(MIN_WIN_H, window.innerHeight - winY() - 8);
+      setWinW(Math.max(MIN_WIN_W, Math.min(maxW, origW + (ev.clientX - startX))));
+      setWinH(Math.max(MIN_WIN_H, Math.min(maxH, origH + (ev.clientY - startY))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      cleanupWindowAction = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    cleanupWindowAction = onUp;
+  };
+
   return (
-    <section class="fx-panel" aria-label="FX Rack">
-      <header class="fx-header">
+    <section
+      class={`fx-window ${props.isFocused ? "focused" : ""}`}
+      aria-label={`FX: ${targetMeta().name}`}
+      style={{
+        left: `${winX()}px`,
+        top: `${winY()}px`,
+        width: `${winW()}px`,
+        height: `${winH()}px`,
+        "z-index": props.zIndex,
+      }}
+      onMouseDown={() => props.project.focusFx(props.targetId)}
+    >
+      <div class="fx-titlebar" onMouseDown={handleTitleMouseDown}>
         <div class="fx-target-badge">
           <span class="fx-target-dot" style={{ background: targetMeta().color }} />
-          <span class="fx-target-name">{targetMeta().name}</span>
+          <span class="fx-target-name">FX: {targetMeta().name}</span>
+          <span class="fx-title-plugin">Pro-EQ</span>
         </div>
 
+        <button
+          class="mini-btn fx-close-btn"
+          title="Close FX Window (Esc)"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={() => props.project.closeFx(props.targetId)}
+        >
+          ×
+        </button>
+      </div>
+
+      <header class="fx-header">
         <div class="fx-plugin-tab active">
           <button
             class={`fx-led ${targetMeta().eq.enabled ? "on" : ""}`}
@@ -115,10 +234,6 @@ export function FxPanel(props: FxPanelProps) {
               : targetMeta().eq.outputGainDb.toFixed(1)}
           </span>
         </div>
-
-        <button class="mini-btn" title="Close FX Rack (Esc)" onClick={() => props.project.closeFx()}>
-          ×
-        </button>
       </header>
 
       <Show when={targetMeta().eq}>
@@ -128,13 +243,15 @@ export function FxPanel(props: FxPanelProps) {
             targetId={props.targetId}
             eq={eqAccessor()}
             rangeDb={rangeDb()}
-            analyzerMode={analyzerMode()}
+            analyzerMode={props.isFocused ? analyzerMode() : "off"}
             selectedBandIdx={selectedBandIdx()}
             onSelectBand={setSelectedBandIdx}
-            onRegisterRenderTick={props.onRegisterRenderTick}
+            onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
           />
         )}
       </Show>
+
+      <div class="fx-resize-handle" title="Resize FX Window" onMouseDown={handleResizeMouseDown} />
     </section>
   );
 }

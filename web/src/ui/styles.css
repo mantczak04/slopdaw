@@ -473,18 +473,60 @@ input[type="range"] {
   color: #fde68a;
 }
 
-.fx-panel {
-  height: 336px;
-  flex-shrink: 0;
+.fx-window {
+  position: fixed;
   background: #0e1118;
-  border-top: 1px solid #30394c;
+  border: 1px solid #303a4f;
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72);
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+
+.fx-window.focused {
+  border-color: #4d5e80;
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.82);
+}
+
+.fx-titlebar {
+  height: 30px;
+  flex-shrink: 0;
+  background: #171c29;
+  border-bottom: 1px solid #262e40;
+  padding: 0 8px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: grab;
+  user-select: none;
+}
+
+.fx-window.focused .fx-titlebar {
+  background: #1b2232;
+}
+
+.fx-titlebar:active {
+  cursor: grabbing;
+}
+
+.fx-title-plugin {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-1);
+  margin-left: 4px;
+}
+
+.fx-close-btn {
+  width: 20px;
+  height: 20px;
+  font-size: 13px;
+  line-height: 18px;
 }
 
 .fx-header {
-  height: 36px;
+  height: 34px;
   flex-shrink: 0;
   background: #131722;
   border-bottom: 1px solid var(--border);
@@ -494,6 +536,21 @@ input[type="range"] {
   gap: 10px;
   white-space: nowrap;
   overflow-x: auto;
+}
+
+.fx-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, #475569 50%, #475569 62%, transparent 62%, transparent 74%, #64748b 74%, #64748b 86%, transparent 86%);
+  opacity: 0.7;
+}
+
+.fx-resize-handle:hover {
+  opacity: 1;
 }
 
 .fx-target-badge {
