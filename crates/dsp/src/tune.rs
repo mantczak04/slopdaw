@@ -15,7 +15,7 @@ const CTRL_PERIOD: u32 = 16;
 const EPOCH_LOCK: f32 = 0.75;
 /// Largest change of a grain's read speed (input samples per output sample, relative to its
 /// nominal rate) used to keep its pulse on its window centre when the pitch ratio changes under it.
-const WARP_MAX: f32 = 0.1;
+const WARP_MAX: f32 = 0.2;
 /// Unvoiced time after which grains stop shifting (two detector hops: rides out a single missed
 /// hop, yet keeps consonants from being re-pitched for the whole note-memory holdover).
 const TONAL_HOLD_S: f32 = 0.01;
