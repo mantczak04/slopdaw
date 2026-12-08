@@ -19,9 +19,9 @@ const TONAL_HOLD_S: f32 = 0.01;
 /// Longest pitch period (samples) the shifters are sized for.
 const MAX_PERIOD: f32 = 1200.0;
 /// A closer scale note must stay closer for this long before a vibrato-sized excursion retargets.
-const NOTE_SWITCH_HOLD_S: f32 = 0.045;
+const NOTE_SWITCH_HOLD_S: f32 = 0.03;
 /// Margin (semitones) by which a closer scale note retargets immediately.
-const NOTE_SWITCH_NOW_ST: f32 = 0.7;
+const NOTE_SWITCH_NOW_ST: f32 = 0.25;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
