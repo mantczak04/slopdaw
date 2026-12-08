@@ -132,14 +132,15 @@ struct PsolaGrain {
     gain: f32,
 }
 
-/// Taps of the fractional-delay interpolator (Kaiser-windowed sinc): flat to within 0.1 dB and
-/// -40 dB complex error up to 16 kHz at 48 kHz, where a 4-point cubic loses 3 dB at 16 kHz and
-/// modulates high harmonics grain to grain.
+/// Taps of the fractional-delay interpolator (Kaiser-windowed sinc). Complex error against an
+/// ideal delay stays below -68 dB up to 12 kHz and -44 dB up to 16 kHz at 48 kHz; the 4-point
+/// cubic it replaced is at -10 dB at 16 kHz (3 dB droop) and modulated high harmonics by grain.
 const SINC_TAPS: usize = 12;
-/// Fractional delays are rounded to 1/SINC_PHASES of a sample (a timing error of at most 0.002
-/// sample, -48 dB relative at 16 kHz).
+/// Kernel rows per sample of fractional delay; neighbouring rows are blended linearly.
 const SINC_PHASES: usize = 64;
-const SINC_BETA: f32 = 5.0;
+/// Kaiser shape. Lower flattens the top octave, higher cuts the images a sweeping fractional
+/// delay (read rate != 1) makes of loud low harmonics: -70 dB at 5, -83 dB at 7 (cubic: -92 dB).
+const SINC_BETA: f32 = 7.0;
 type SincTable = [[f32; SINC_TAPS]; SINC_PHASES + 2];
 
 fn bessel_i0(x: f32) -> f32 {
