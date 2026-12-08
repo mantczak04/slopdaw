@@ -1,7 +1,7 @@
 # 0003: Auto-Tune Control Law Follows the Antares Documentation
 
 - **Date**: 2026-12-08
-- **Status**: Accepted
+- **Status**: Accepted (supersedes decision 5 of 0002: 0.7 st / 45 ms retargeting)
 
 ## Context
 
@@ -20,7 +20,7 @@ Gaps found:
 2. **Retargeting.** A closer scale note wins at once when it leads by 0.25 st (12.5 c past the midpoint). A lead over 0.12 st must persist for 30 ms.
 3. **Natural Vibrato scales the sung vibrato before correction.** The output pitch is `detected + v + correction`, where `v = (nv/12) * (detected - centre)` and the correction follows `target - detected - v`. The vibrato centre uses two 80 ms poles. With every note bypassed, the nearest semitone is tracked for metering and hold timing but is not corrected toward.
 4. **Flex-Tune is a correction zone.** The full correction applies within `half-gap * (1 - flex/100)^2` of the target, where half-gap is half the distance to the neighbouring scale note on the voice's side. It fades to none over `0.1 st * (1 - flex/100)` beyond that. The pitch-velocity term and the flex-dependent hysteresis are removed.
-5. **Presets.** Flex-Tune is lowered in Modern Pop (25 to 10), Natural Transparent (55 to 10) and Melodic Rap (15 to 5), so notes up to 40 c off still land.
+5. **Presets.** Flex-Tune is 0 in Modern Pop (was 25), Natural Transparent (was 55) and Melodic Rap (was 15). With the zone law, even Flex 5-10 left held notes 20-50 c off and let +-45 c vibrato peaks through, so these presets get their expression from Retune Speed and Humanize only. Every preset now lands held notes 30-50 c off within 1 c.
 
 ## Alternatives Considered
 
@@ -51,3 +51,5 @@ Bench numbers at 48 kHz, before -> after:
 - Natural Vibrato no longer acts at Retune Speed 0, where all pitch variation is suppressed (manual).
 - A vibrato of +-80 c around a note now flips the target on every crossing (27 flips in 1.6 s), as Antares does without "Targeting Ignores Vibrato". Before, it flipped 13 times and sat 31 c flat.
 - Moderate Flex-Tune lets vibrato peaks that leave the zone pass uncorrected.
+- After reaching the note, no preset overshoots by more than 20 c (the bench's landing tolerance). A one-pole cannot overshoot.
+- Natural Vibrato +12 at Retune Speed 0 no longer puts the sung vibrato back on a hard-tuned note.
