@@ -22,6 +22,10 @@ const MAX_PERIOD: f32 = 1200.0;
 const NOTE_SWITCH_HOLD_S: f32 = 0.03;
 /// Margin (semitones) by which a closer scale note retargets immediately.
 const NOTE_SWITCH_NOW_ST: f32 = 0.25;
+/// Retune Speed (ms) per correction time constant: a step is 98% corrected after Retune Speed.
+const RETUNE_MS_PER_TAU: f32 = 4.0;
+/// Retune Speed (ms) that Humanize 100 adds on the sustained part of a held note.
+const HUMANIZE_MAX_MS: f32 = 200.0;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
@@ -481,12 +485,15 @@ impl AutoTune {
     }
 
     /// One-pole coefficient pulling the correction toward the scale note (1.0 = instant).
+    /// Retune Speed is the time to (nearly) complete a correction, so the time constant is a
+    /// quarter of it; Humanize lengthens it on the sustained part of held notes.
     #[inline]
     fn retune_coeff(&self, sr: f32) -> f32 {
-        let base_s = self.retune_speed_ms * if self.classic_mode { 0.00075 } else { 0.001 };
+        let base_ms = self.retune_speed_ms * if self.classic_mode { 0.75 } else { 1.0 };
         let hold = ((self.note_hold_s - 0.14) / 0.35).clamp(0.0, 1.0);
-        let tau_s = base_s + self.humanize * 0.01 * hold * 0.160;
-        if tau_s < 0.0005 {
+        let retune_ms = base_ms + self.humanize * 0.01 * hold * HUMANIZE_MAX_MS;
+        let tau_s = retune_ms * 0.001 / RETUNE_MS_PER_TAU;
+        if tau_s < 0.0001 {
             1.0
         } else {
             one_pole_coeff(tau_s, sr)
