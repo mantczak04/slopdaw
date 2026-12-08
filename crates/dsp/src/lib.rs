@@ -819,6 +819,72 @@ mod tests {
         }
     }
 
+    /// Formant mode at Retune Speed 0 must hold the scale note through input vibrato with no
+    /// grain-rate pitch jitter: the output then repeats exactly every 11 periods of A4 (1200
+    /// samples at 48 kHz), which a comb filter at that lag measures directly.
+    #[test]
+    fn autotune_hard_tune_output_is_periodic_under_vibrato() {
+        let sr = 48_000.0_f32;
+        let mut tune = AutoTune::new(sr);
+        tune.set_params(
+            true,
+            TuneInputType::AltoTenor,
+            false,
+            true,
+            0x0FFF,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            440.0,
+            100.0,
+            1.0,
+        );
+        let total = 36_000usize;
+        let mut input = Vec::with_capacity(total);
+        let mut phase = 0.0_f32;
+        for i in 0..total {
+            let cents = -20.0 + 30.0 * (TAU * 5.5 * i as f32 / sr).sin();
+            phase = (phase + TAU * 440.0 * (cents / 1200.0).exp2() / sr) % TAU;
+            input.push(
+                0.35 * phase.sin()
+                    + 0.18 * (2.0 * phase).sin()
+                    + 0.10 * (3.0 * phase).sin()
+                    + 0.05 * (4.0 * phase).sin(),
+            );
+        }
+        let mut out = input.clone();
+        let mut right = input.clone();
+        for (bl, br) in out
+            .chunks_mut(MAX_BLOCK_SIZE)
+            .zip(right.chunks_mut(MAX_BLOCK_SIZE))
+        {
+            tune.process_block(bl, br, sr);
+        }
+
+        let comb_residual = |buf: &[f32]| -> f32 {
+            let mut diff = 0.0_f32;
+            let mut energy = 0.0_f32;
+            for i in 24_000..total {
+                let d = buf[i] - buf[i - 1200];
+                diff += d * d;
+                energy += buf[i] * buf[i] + buf[i - 1200] * buf[i - 1200];
+            }
+            diff / energy
+        };
+        let res_in = comb_residual(&input);
+        let res_out = comb_residual(&out);
+        assert!(
+            res_in > 0.2,
+            "vibrato input should not be periodic: {res_in}"
+        );
+        assert!(
+            res_out < 0.002,
+            "hard-tuned output is not periodic at A4: {res_out}"
+        );
+    }
+
     #[test]
     fn simd_edge_lengths_and_scalar_equivalence() {
         for len in [0usize, 1, 3, 4, 7, 128, 131] {

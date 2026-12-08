@@ -2,13 +2,26 @@ use core::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use crate::simd::flush_denormal;
 
-const DELAY_LEN: usize = 4096;
+const DELAY_LEN: usize = 8192;
 const DELAY_MASK: usize = DELAY_LEN - 1;
 const DET_BUF_LEN: usize = 1024;
 const DET_BUF_MASK: usize = DET_BUF_LEN - 1;
 const HOP_DECIM: usize = 128;
 const MAX_TAU_DET: usize = 460;
-const MAX_GRAINS: usize = 8;
+const MAX_GRAINS: usize = 4;
+/// Samples between pitch-ratio / period control points (linearly ramped in between).
+const CTRL_PERIOD: u32 = 16;
+/// Fraction of the measured epoch error corrected per grain (1.0 = snap, lower = smoother).
+const EPOCH_LOCK: f32 = 0.75;
+/// Unvoiced time after which grains stop shifting (two detector hops: rides out a single missed
+/// hop, yet keeps consonants from being re-pitched for the whole note-memory holdover).
+const TONAL_HOLD_S: f32 = 0.01;
+/// Longest pitch period (samples) the shifters are sized for.
+const MAX_PERIOD: f32 = 1200.0;
+/// A closer scale note must stay closer for this long before a vibrato-sized excursion retargets.
+const NOTE_SWITCH_HOLD_S: f32 = 0.045;
+/// Margin (semitones) by which a closer scale note retargets immediately.
+const NOTE_SWITCH_NOW_ST: f32 = 0.7;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
@@ -95,12 +108,15 @@ impl MonoTptLp2 {
     }
 }
 
+/// One pitch-synchronous grain. `phase` counts output periods since the grain's synthesis mark;
+/// the window is centred one period later (on the next mark) and spans `half_width` periods
+/// either side, so at `half_width == 1` consecutive windows sum to exactly one.
 #[derive(Copy, Clone, Debug, Default)]
 struct PsolaGrain {
     active: bool,
+    phase: f32,
+    half_width: f32,
     read_delay: f32,
-    pos: f32,
-    len: f32,
 }
 
 #[inline(always)]
@@ -122,42 +138,36 @@ fn read_cubic(buf: &[f32; DELAY_LEN], write_pos: usize, delay: f32) -> f32 {
 }
 
 #[inline]
-fn nearest_scale_midi(midi: f32, note_mask: u16, prev_target: Option<f32>, hyst_st: f32) -> f32 {
-    let mask = note_mask & 0x0FFF;
+fn note_in_mask(note: f32, mask: u16) -> bool {
+    (mask & (1 << (note.round() as i32).rem_euclid(12))) != 0
+}
+
+/// Nearest enabled scale note to `midi` (`midi` itself when no note is enabled).
+#[inline]
+fn nearest_scale_midi(midi: f32, mask: u16) -> f32 {
     if mask == 0 {
         return midi;
     }
     let center = midi.round() as i32;
     let mut best_note = midi;
     let mut best_dist = f32::MAX;
-
     for m in (center - 12)..=(center + 12) {
-        let pc = m.rem_euclid(12) as u16;
-        if (mask & (1 << pc)) != 0 {
-            let dist = (midi - m as f32).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best_note = m as f32;
-            }
+        let dist = (midi - m as f32).abs();
+        if dist < best_dist && note_in_mask(m as f32, mask) {
+            best_dist = dist;
+            best_note = m as f32;
         }
     }
-
-    if let Some(prev) = prev_target {
-        let prev_i = prev.round() as i32;
-        let pc = prev_i.rem_euclid(12) as u16;
-        if (mask & (1 << pc)) != 0 {
-            let cur_dist = (midi - prev_i as f32).abs();
-            if cur_dist <= best_dist + hyst_st {
-                return prev_i as f32;
-            }
-        }
-    }
-
     best_note
 }
 
 /// Real-time vocal pitch detector & dual-mode pitch shifter (Antares Auto-Tune Pro style).
 /// Zero heap allocations after `new()`.
+///
+/// Detection runs once per hop; everything that reaches the shifters is continuous: the detected
+/// pitch is ramped per sample, the correction follows it with the Retune Speed time constant and
+/// the output pitch is `detected + correction`, so at Retune Speed 0 it sits exactly on the scale
+/// note regardless of detector lag.
 #[derive(Clone, Debug)]
 pub struct AutoTune {
     pub enabled: bool,
@@ -184,7 +194,6 @@ pub struct AutoTune {
     decim_phase: usize,
     hp_state: f32,
     det_lpf: MonoTptLp2,
-    pm_lpf_state: f32,
 
     det_ring: [f32; DET_BUF_LEN],
     det_write: usize,
@@ -193,21 +202,32 @@ pub struct AutoTune {
 
     voiced_valid: bool,
     prev_tau: f32,
-    period_samples: f32,
     prev_midi: f32,
     has_prev_midi: bool,
     prev_target_midi: Option<f32>,
+    switch_pending_s: f32,
     note_hold_s: f32,
     pitch_slow: f32,
-    desired_corr_st: f32,
-    smoothed_corr_st: f32,
+
+    // Per-sample control path
+    in_midi: f32,
+    midi_inc: f32,
+    midi_ramp_left: u32,
+    target_note: f32,
+    pull_scale: f32,
+    vib_term: f32,
+    corr_coeff: f32,
+    corr_st: f32,
     transpose_smooth: f32,
-    pitch_ratio: f32,
-    retune_tick: u32,
+    ctrl_tick: u32,
+    ratio: f32,
+    ratio_inc: f32,
+    inv_period: f32,
+    inv_period_inc: f32,
 
     buf_l: [f32; DELAY_LEN],
     buf_r: [f32; DELAY_LEN],
-    lp_buf: [f32; DELAY_LEN],
+    mono_buf: [f32; DELAY_LEN],
     write_pos: usize,
 
     // Mode 1: Pitch-synchronous dual-tap resampler
@@ -219,7 +239,9 @@ pub struct AutoTune {
 
     // Mode 2: Formant-preserving TD-PSOLA
     grains: [PsolaGrain; MAX_GRAINS],
-    psola_phase: f32,
+    syn_phase: f32,
+    ana_delay: f32,
+    psola_live: bool,
 
     formant_blend: f32,
     mix_smooth: f32,
@@ -257,27 +279,35 @@ impl AutoTune {
             decim_phase: 0,
             hp_state: 0.0,
             det_lpf: MonoTptLp2::new(2000.0, sr),
-            pm_lpf_state: 0.0,
             det_ring: [0.0; DET_BUF_LEN],
             det_write: 0,
             hop_counter: 0,
             unvoiced_s: 0.0,
             voiced_valid: false,
             prev_tau: 0.0,
-            period_samples: sr / 220.0,
             prev_midi: 69.0,
             has_prev_midi: false,
             prev_target_midi: None,
+            switch_pending_s: 0.0,
             note_hold_s: 0.0,
             pitch_slow: 69.0,
-            desired_corr_st: 0.0,
-            smoothed_corr_st: 0.0,
+            in_midi: 57.0,
+            midi_inc: 0.0,
+            midi_ramp_left: 0,
+            target_note: 57.0,
+            pull_scale: 1.0,
+            vib_term: 0.0,
+            corr_coeff: 1.0,
+            corr_st: 0.0,
             transpose_smooth: 0.0,
-            pitch_ratio: 1.0,
-            retune_tick: 0,
+            ctrl_tick: 0,
+            ratio: 1.0,
+            ratio_inc: 0.0,
+            inv_period: 220.0 / sr,
+            inv_period_inc: 0.0,
             buf_l: [0.0; DELAY_LEN],
             buf_r: [0.0; DELAY_LEN],
-            lp_buf: [0.0; DELAY_LEN],
+            mono_buf: [0.0; DELAY_LEN],
             write_pos: 0,
             res_delay: [192.0, 192.0],
             res_active: 0,
@@ -285,7 +315,9 @@ impl AutoTune {
             res_xf_len: 128.0,
             res_xf_active: false,
             grains: [PsolaGrain::default(); MAX_GRAINS],
-            psola_phase: 0.0,
+            syn_phase: 0.0,
+            ana_delay: 0.0,
+            psola_live: false,
             formant_blend: 1.0,
             mix_smooth: 1.0,
             tail_samples: 0,
@@ -321,27 +353,35 @@ impl AutoTune {
         self.decim_phase = 0;
         self.hp_state = 0.0;
         self.det_lpf = MonoTptLp2::new(2000.0, sr);
-        self.pm_lpf_state = 0.0;
         self.det_ring.fill(0.0);
         self.det_write = 0;
         self.hop_counter = 0;
         self.unvoiced_s = 0.0;
         self.voiced_valid = false;
         self.prev_tau = 0.0;
-        self.period_samples = sr / 220.0;
         self.prev_midi = 69.0;
         self.has_prev_midi = false;
         self.prev_target_midi = None;
+        self.switch_pending_s = 0.0;
         self.note_hold_s = 0.0;
         self.pitch_slow = 69.0;
-        self.desired_corr_st = 0.0;
-        self.smoothed_corr_st = 0.0;
+        self.in_midi = 57.0;
+        self.midi_inc = 0.0;
+        self.midi_ramp_left = 0;
+        self.target_note = 57.0;
+        self.pull_scale = 1.0;
+        self.vib_term = 0.0;
+        self.corr_coeff = 1.0;
+        self.corr_st = 0.0;
         self.transpose_smooth = 0.0;
-        self.pitch_ratio = 1.0;
-        self.retune_tick = 0;
+        self.ctrl_tick = 0;
+        self.ratio = 1.0;
+        self.ratio_inc = 0.0;
+        self.inv_period = 220.0 / sr;
+        self.inv_period_inc = 0.0;
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
-        self.lp_buf.fill(0.0);
+        self.mono_buf.fill(0.0);
         self.write_pos = 0;
         self.res_delay = [192.0, 192.0];
         self.res_active = 0;
@@ -349,7 +389,9 @@ impl AutoTune {
         self.res_xf_len = 128.0;
         self.res_xf_active = false;
         self.grains = [PsolaGrain::default(); MAX_GRAINS];
-        self.psola_phase = 0.0;
+        self.syn_phase = 0.0;
+        self.ana_delay = 0.0;
+        self.psola_live = false;
         self.formant_blend = 1.0;
         self.mix_smooth = 1.0;
         self.tail_samples = 0;
@@ -448,10 +490,52 @@ impl AutoTune {
         }
     }
 
+    /// One-pole coefficient pulling the correction toward the scale note (1.0 = instant).
+    #[inline]
+    fn retune_coeff(&self, sr: f32) -> f32 {
+        let base_s = self.retune_speed_ms * if self.classic_mode { 0.00075 } else { 0.001 };
+        let hold = ((self.note_hold_s - 0.14) / 0.35).clamp(0.0, 1.0);
+        let tau_s = base_s + self.humanize * 0.01 * hold * 0.160;
+        if tau_s < 0.0005 {
+            1.0
+        } else {
+            one_pole_coeff(tau_s, sr)
+        }
+    }
+
+    /// Scale note to correct toward. A closer note wins at once when it is clearly closer (a new
+    /// sung note); a marginal win must persist, so vibrato across a note boundary does not flip
+    /// the target every cycle.
+    #[inline]
+    fn select_target(&mut self, midi: f32, hyst_st: f32, hop_s: f32) -> f32 {
+        let best = nearest_scale_midi(midi, self.note_mask);
+        let target = match self.prev_target_midi {
+            Some(cur) if cur != best && note_in_mask(cur, self.note_mask) => {
+                let margin = (midi - cur).abs() - (midi - best).abs();
+                if margin > hyst_st {
+                    self.switch_pending_s += hop_s;
+                } else {
+                    self.switch_pending_s = 0.0;
+                }
+                if margin >= NOTE_SWITCH_NOW_ST || self.switch_pending_s >= NOTE_SWITCH_HOLD_S {
+                    best
+                } else {
+                    cur
+                }
+            }
+            _ => best,
+        };
+        if self.prev_target_midi != Some(target) {
+            self.switch_pending_s = 0.0;
+        }
+        target
+    }
+
     fn run_yin_hop(&mut self, sr: f32) {
         let decim = self.decim_factor.max(1);
         let fs_det = sr / decim as f32;
-        let hop_s = (HOP_DECIM * decim) as f32 / sr;
+        let hop_len = (HOP_DECIM * decim) as u32;
+        let hop_s = hop_len as f32 / sr;
         let (min_hz, max_hz) = self.input_type.freq_bounds();
 
         let tau_min = ((fs_det / max_hz).floor() as usize).max(16);
@@ -560,12 +644,18 @@ impl AutoTune {
             return;
         }
 
+        let midi = 69.0 + 12.0 * (freq_hz / self.detune_hz).log2();
+        if self.voiced_valid {
+            self.midi_inc = (midi - self.in_midi) / hop_len as f32;
+            self.midi_ramp_left = hop_len;
+        } else {
+            self.in_midi = midi;
+            self.midi_ramp_left = 0;
+        }
         self.voiced_valid = true;
         self.unvoiced_s = 0.0;
         self.prev_tau = tau_exact;
-        self.period_samples = (tau_exact * decim as f32).clamp(16.0, 1200.0);
 
-        let midi = 69.0 + 12.0 * (freq_hz / self.detune_hz).log2();
         let pitch_vel_norm = if self.has_prev_midi {
             let vel = ((midi - self.prev_midi) / hop_s.max(1e-4)).abs();
             (vel / 35.0).clamp(0.0, 1.0)
@@ -580,7 +670,7 @@ impl AutoTune {
         } else {
             0.12 + (self.flex_tune * 0.01) * 0.10
         };
-        let target = nearest_scale_midi(midi, self.note_mask, self.prev_target_midi, hyst);
+        let target = self.select_target(midi, hyst, hop_s);
         if let Some(prev_t) = self.prev_target_midi
             && (prev_t - target).abs() < 0.1
         {
@@ -596,7 +686,7 @@ impl AutoTune {
         let vib_st = (midi - self.pitch_slow).clamp(-1.5, 1.5);
         let hold_vib_ramp = ((self.note_hold_s - 0.10) / 0.12).clamp(0.0, 1.0);
 
-        let pull_scale = if self.classic_mode {
+        self.pull_scale = if self.classic_mode {
             1.0
         } else {
             let dev = (midi - target).abs();
@@ -604,13 +694,13 @@ impl AutoTune {
             let ss = t * t * (3.0 - 2.0 * t);
             (1.0 - (self.flex_tune * 0.01) * (0.72 * ss + 0.28 * pitch_vel_norm)).clamp(0.10, 1.0)
         };
+        self.vib_term = (self.natural_vibrato / 12.0) * vib_st * hold_vib_ramp;
+        self.target_note = target;
+        self.corr_coeff = self.retune_coeff(sr);
 
         self.detected_midi = midi;
         self.target_midi = target;
         self.input_cents = (midi - target) * 100.0;
-        self.desired_corr_st = ((target - midi) * pull_scale
-            + (self.natural_vibrato / 12.0) * vib_st * hold_vib_ramp)
-            .clamp(-6.0, 6.0);
     }
 
     #[inline]
@@ -620,8 +710,8 @@ impl AutoTune {
             self.voiced_valid = false;
             self.has_prev_midi = false;
             self.prev_target_midi = None;
+            self.switch_pending_s = 0.0;
             self.note_hold_s = 0.0;
-            self.desired_corr_st *= 0.85;
             self.detected_midi = 0.0;
             self.target_midi = 0.0;
             self.input_cents *= 0.80;
@@ -629,9 +719,9 @@ impl AutoTune {
     }
 
     #[inline(always)]
-    fn step_resampler(&mut self, sr: f32, ratio: f32) -> (f32, f32) {
+    fn step_resampler(&mut self, sr: f32, period: f32, ratio: f32) -> (f32, f32) {
         let t0 = if self.voiced_valid {
-            self.period_samples
+            period
         } else {
             0.014 * sr
         };
@@ -642,7 +732,7 @@ impl AutoTune {
         let min_safe = 6.0;
         let max_safe = (DELAY_LEN - 16) as f32;
         let trigger_low = 10.0 + (ratio - 1.0).max(0.0) * (xf_len + 8.0);
-        let trigger_high = (trigger_low + jump + 160.0).min(max_safe - 300.0);
+        let trigger_high = trigger_low + jump + 160.0;
 
         let act = self.res_active;
         let other = 1 - act;
@@ -695,77 +785,117 @@ impl AutoTune {
         (wet_l, wet_r)
     }
 
-    #[inline(always)]
-    fn step_psola(&mut self, ratio: f32) -> (f32, f32) {
-        let t0 = self.period_samples.clamp(24.0, 1000.0);
-        let t_out = (t0 / ratio.max(0.35)).clamp(24.0, 1400.0);
-        let throat_rate = 100.0 / self.throat.clamp(50.0, 200.0);
+    /// Where the energy of the pitch period around `centre_delay` sits relative to it, in samples
+    /// (positive = later): the phase of the period-rate component of the squared signal, scaled
+    /// by how concentrated that energy is. Sub-sample smooth, unlike a peak pick.
+    #[inline]
+    fn epoch_offset(&self, centre_delay: f32, period: f32) -> f32 {
+        let newest = (centre_delay - 0.5 * period).round().max(1.0);
+        let w = TAU / period;
+        let (rot_s, rot_c) = w.sin_cos();
+        let (mut s, mut c) = (w * (newest - centre_delay)).sin_cos();
+        let base = self.write_pos + DELAY_LEN - newest as usize;
+        let mut re = 0.0_f32;
+        let mut im = 0.0_f32;
+        let mut total = 0.0_f32;
+        for k in 0..period.round() as usize {
+            let v = self.mono_buf[(base - k) & DELAY_MASK];
+            let e = v * v;
+            re += e * c;
+            im += e * s;
+            total += e;
+            let c_next = c * rot_c - s * rot_s;
+            s = s * rot_c + c * rot_s;
+            c = c_next;
+        }
+        if total < 1e-12 {
+            return 0.0;
+        }
+        let concentration = ((re * re + im * im).sqrt() / total * 5.0).min(1.0);
+        -im.atan2(re) / w * concentration
+    }
 
-        self.psola_phase += 1.0;
-        if self.psola_phase >= t_out {
-            self.psola_phase -= t_out;
-            if let Some(slot) = self.grains.iter_mut().find(|g| !g.active) {
-                let g_len = (2.0 * t0).max(1.35 * t_out).clamp(64.0, 2000.0);
-                let min_peak = (0.5 * g_len + 0.5 * t0 + 16.0).max(1.5 * t0);
-                let base_center = min_peak.clamp(48.0, 2200.0);
-                let search_lo = (base_center - 0.5 * t0).max(16.0) as usize;
-                let search_hi = (base_center + 0.5 * t0).min(2800.0) as usize;
-
-                let mut peak_d = base_center;
-                let mut best_amp = -1.0_f32;
-                for d in search_lo..=search_hi {
-                    let v = self.lp_buf[(self.write_pos + DELAY_LEN - d) & DELAY_MASK];
-                    if v > best_amp {
-                        best_amp = v;
-                        peak_d = d as f32;
-                    }
-                }
-
-                let start_raw = peak_d - 0.5 * g_len * (1.0 - throat_rate);
-                let min_d = 8.0 + (throat_rate - 1.0).max(0.0) * g_len;
-                let max_d = (DELAY_LEN as f32 - 16.0) - (1.0 - throat_rate).max(0.0) * g_len;
-                let start_delay = start_raw.clamp(min_d, max_d.max(min_d));
-
-                *slot = PsolaGrain {
-                    active: true,
-                    read_delay: start_delay,
-                    pos: 0.0,
-                    len: g_len,
-                };
+    /// Start a grain at a synthesis mark. Its analysis centre is the previous centre moved by
+    /// whole input periods (so consecutive grains stay phase-coherent) to hold the delay, then
+    /// eased toward the period's energy centre so output pitch never inherits period-estimate
+    /// error and the window stays on the glottal pulse.
+    #[inline]
+    fn spawn_grain(&mut self, period: f32, inc: f32, shift: f32, formant_rate: f32, tonal: bool) {
+        let out_period = 1.0 / inc;
+        // Two input periods when lowering pitch, two output periods when raising it. The window
+        // centre must not depend on the ratio or pitch changes would shift the output pulses.
+        let half_width = shift.clamp(0.35, 1.0);
+        // Smallest centre delay that keeps a faster-than-realtime grain behind the write head.
+        let d_min = (out_period * (half_width * (formant_rate - 1.0) - 1.0)).max(0.0) + 8.0;
+        let steps = ((self.ana_delay - d_min) / period - 0.5).round();
+        let mut d = self.ana_delay - steps * period;
+        if tonal {
+            d -= EPOCH_LOCK * self.epoch_offset(d, period);
+            if d < d_min {
+                // Too close to the write head: fall back one period and re-lock there, since the
+                // estimated period alone is not exact enough to stay on the pulse.
+                d += period;
+                d = (d - EPOCH_LOCK * self.epoch_offset(d, period)).max(d_min);
             }
+        }
+        self.ana_delay = d;
+
+        let to_centre = (1.0 - self.syn_phase) * out_period;
+        let mut read_delay = d + formant_rate * to_centre;
+        if !tonal && formant_rate == 1.0 {
+            // Unshifted pass-through needs no sub-sample timing; a whole-sample tap is lossless.
+            read_delay = read_delay.round();
+        }
+        if let Some(slot) = self.grains.iter_mut().find(|g| !g.active) {
+            *slot = PsolaGrain {
+                active: true,
+                phase: self.syn_phase,
+                half_width,
+                read_delay,
+            };
+        }
+    }
+
+    #[inline(always)]
+    fn step_psola(&mut self, period: f32, formant_rate: f32) -> (f32, f32) {
+        if !self.psola_live {
+            self.psola_live = true;
+            self.grains = [PsolaGrain::default(); MAX_GRAINS];
+            self.syn_phase = 0.0;
+            self.ana_delay = period;
+        }
+        // Unvoiced input passes through as unity-rate grains: windows sum to one at a fixed delay.
+        let tonal = self.voiced_valid && self.unvoiced_s < TONAL_HOLD_S;
+        let shift = if tonal { self.ratio } else { 1.0 };
+        let inc = self.inv_period * shift;
+
+        self.ana_delay += 1.0;
+        self.syn_phase += inc;
+        if self.syn_phase >= 1.0 {
+            self.syn_phase -= 1.0;
+            self.spawn_grain(period, inc, shift, formant_rate, tonal);
         }
 
         let mut acc_l = 0.0_f32;
         let mut acc_r = 0.0_f32;
-        let mut sum_w = 0.0_f32;
         for grain in &mut self.grains {
             if !grain.active {
                 continue;
             }
-            let u = (grain.pos / grain.len.max(1.0)).clamp(0.0, 1.0);
-            let w = 0.5 - 0.5 * (TAU * u).cos();
-            let d = grain.read_delay;
-            acc_l += read_cubic(&self.buf_l, self.write_pos, d) * w;
-            acc_r += read_cubic(&self.buf_r, self.write_pos, d) * w;
-            sum_w += w;
-
-            grain.read_delay =
-                (grain.read_delay + 1.0 - throat_rate).clamp(3.0, (DELAY_LEN - 8) as f32);
-            grain.pos += 1.0;
-            if grain.pos >= grain.len {
+            let x = ((grain.phase - 1.0) / grain.half_width).abs();
+            if x < 1.0 {
+                let t = 1.0 - x;
+                let w = t * t * (3.0 - 2.0 * t);
+                acc_l += read_cubic(&self.buf_l, self.write_pos, grain.read_delay) * w;
+                acc_r += read_cubic(&self.buf_r, self.write_pos, grain.read_delay) * w;
+            }
+            grain.phase += inc;
+            grain.read_delay += 1.0 - formant_rate;
+            if grain.phase >= 1.0 + grain.half_width {
                 grain.active = false;
             }
         }
-
-        if sum_w > 1e-4 {
-            let norm = 1.0 / sum_w.max(0.35);
-            (acc_l * norm, acc_r * norm)
-        } else {
-            (
-                read_cubic(&self.buf_l, self.write_pos, 192.0),
-                read_cubic(&self.buf_r, self.write_pos, 192.0),
-            )
-        }
+        (acc_l, acc_r)
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], sr: f32) {
@@ -776,22 +906,18 @@ impl AutoTune {
         self.ensure_sample_rate(sr);
 
         let hp_c = one_pole_coeff(1.0 / (TAU * 50.0), sr);
-        let pm_c = one_pole_coeff(1.0 / (TAU * 600.0), sr);
         let tr_c = one_pole_coeff(0.008, sr);
         let blend_c = one_pole_coeff(0.010, sr);
         let mix_c = one_pole_coeff(0.008, sr);
-
-        let tau_base = if self.classic_mode {
-            if self.retune_speed_ms <= 0.5 {
-                0.0010
-            } else {
-                (self.retune_speed_ms * 0.00075).max(0.0010)
-            }
-        } else if self.retune_speed_ms <= 0.5 {
-            0.0015
+        let release_c = one_pole_coeff(0.030, sr);
+        self.corr_coeff = self.retune_coeff(sr);
+        let formant_rate = 100.0 / self.throat;
+        let target_blend = if self.formant_enabled && !self.classic_mode {
+            1.0
         } else {
-            self.retune_speed_ms * 0.001
+            0.0
         };
+        let ctrl_k = 1.0 / CTRL_PERIOD as f32;
 
         let mut max_abs = 0.0_f32;
         for i in 0..n {
@@ -803,11 +929,10 @@ impl AutoTune {
             self.hp_state += hp_c * (mono - self.hp_state);
             let hp = mono - self.hp_state;
             let det_s = self.det_lpf.process(hp);
-            self.pm_lpf_state += pm_c * (hp - self.pm_lpf_state);
 
             self.buf_l[self.write_pos] = x_l;
             self.buf_r[self.write_pos] = x_r;
-            self.lp_buf[self.write_pos] = self.pm_lpf_state;
+            self.mono_buf[self.write_pos] = hp;
 
             self.decim_phase += 1;
             if self.decim_phase >= self.decim_factor {
@@ -821,31 +946,50 @@ impl AutoTune {
                 }
             }
 
-            let hum_factor =
-                (self.humanize * 0.01) * ((self.note_hold_s - 0.14) / 0.35).clamp(0.0, 1.0);
-            let tau_eff = tau_base + hum_factor * 0.160;
-            let corr_c = one_pole_coeff(tau_eff.max(0.001), sr);
-            self.smoothed_corr_st += (self.desired_corr_st - self.smoothed_corr_st) * corr_c;
+            if self.midi_ramp_left > 0 {
+                self.midi_ramp_left -= 1;
+                self.in_midi += self.midi_inc;
+            }
+            if self.voiced_valid {
+                let desired = ((self.target_note - self.in_midi) * self.pull_scale + self.vib_term)
+                    .clamp(-6.0, 6.0);
+                self.corr_st += (desired - self.corr_st) * self.corr_coeff;
+            } else {
+                self.corr_st -= self.corr_st * release_c;
+            }
             self.transpose_smooth += (self.transpose - self.transpose_smooth) * tr_c;
 
-            self.retune_tick = (self.retune_tick + 1) & 15;
-            if self.retune_tick == 0 {
-                let total_shift_st = self.smoothed_corr_st + self.transpose_smooth;
-                self.pitch_ratio = 2.0_f32.powf(total_shift_st / 12.0).clamp(0.35, 2.85);
+            if self.ctrl_tick == 0 {
+                let ratio = ((self.corr_st + self.transpose_smooth) * (1.0 / 12.0))
+                    .exp2()
+                    .clamp(0.35, 2.85);
+                let inv_period = (self.detune_hz * ((self.in_midi - 69.0) * (1.0 / 12.0)).exp2()
+                    / sr)
+                    .clamp(1.0 / MAX_PERIOD, 1.0 / 16.0);
+                self.ratio_inc = (ratio - self.ratio) * ctrl_k;
+                self.inv_period_inc = (inv_period - self.inv_period) * ctrl_k;
             }
-            let ratio = self.pitch_ratio;
+            self.ctrl_tick = (self.ctrl_tick + 1) % CTRL_PERIOD;
+            self.ratio += self.ratio_inc;
+            self.inv_period += self.inv_period_inc;
+            let period = 1.0 / self.inv_period;
 
-            let res_out = self.step_resampler(sr, ratio);
-            let use_psola = self.formant_enabled && !self.classic_mode && self.voiced_valid;
-            let target_blend = if use_psola { 1.0 } else { 0.0 };
             self.formant_blend += (target_blend - self.formant_blend) * blend_c;
-
-            let psola_out = if self.formant_blend > 0.001 || use_psola {
-                self.step_psola(ratio)
+            if (target_blend - self.formant_blend).abs() < 0.001 {
+                self.formant_blend = target_blend;
+            }
+            // Both shifters only overlap while the Classic/Formant toggle crossfades.
+            let res_out = if self.formant_blend < 1.0 {
+                self.step_resampler(sr, period, self.ratio)
             } else {
-                res_out
+                (0.0, 0.0)
             };
-
+            let psola_out = if self.formant_blend > 0.0 {
+                self.step_psola(period, formant_rate)
+            } else {
+                self.psola_live = false;
+                (0.0, 0.0)
+            };
             let wet_l = res_out.0 + (psola_out.0 - res_out.0) * self.formant_blend;
             let wet_r = res_out.1 + (psola_out.1 - res_out.1) * self.formant_blend;
 
@@ -856,7 +1000,7 @@ impl AutoTune {
             self.write_pos = (self.write_pos + 1) & DELAY_MASK;
         }
 
-        self.correction_cents = self.smoothed_corr_st * 100.0;
+        self.correction_cents = self.corr_st * 100.0;
 
         if max_abs > 1e-6 {
             self.tail_samples = DELAY_LEN as u32;
@@ -865,11 +1009,9 @@ impl AutoTune {
         }
 
         self.hp_state = flush_denormal(self.hp_state);
-        self.pm_lpf_state = flush_denormal(self.pm_lpf_state);
         self.det_lpf.flush();
-        self.smoothed_corr_st = flush_denormal(self.smoothed_corr_st);
+        self.corr_st = flush_denormal(self.corr_st);
         self.transpose_smooth = flush_denormal(self.transpose_smooth);
-        self.desired_corr_st = flush_denormal(self.desired_corr_st);
         self.correction_cents = flush_denormal(self.correction_cents);
         self.input_cents = flush_denormal(self.input_cents);
     }
