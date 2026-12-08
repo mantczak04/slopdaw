@@ -14,7 +14,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - `src/eq.rs` — 8-band zero-alloc Cytomic TPT SVF `ParametricEq` (12/24 dB/oct cuts, Bell, Shelves, Notch, BandPass).
 - `src/fft.rs` — zero-alloc 2048-pt radix-2 FFT Pre/Post `SpectrumAnalyzer` (`128` log bins, `20 Hz..20 kHz`).
 - `src/simd.rs` — WASM SIMD128 + scalar kernels (`mix_add_gain`, `apply_gain_ramp`, `peak_and_sum_sq`).
-- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, one pitch-synchronous grain shifter: Formant reads grains at the Throat rate, Classic at the pitch ratio). Design and measurements: `docs/decisions/0002-autotune-grain-engine.md`.
+- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, one pitch-synchronous grain shifter: Formant reads grains at the Throat rate, Classic at the pitch ratio). Design and measurements: `docs/decisions/0002-autotune-grain-engine.md` (shifter), `docs/decisions/0004-autotune-detector-period-pick.md` (detector).
 - `src/engine.rs` — `Engine`, `Track`, `Clip`, `AudioAsset`, `FxKind`, `MASTER_TARGET_ID`, `MONITOR_TRACK_NONE`, `process_block_with_input`.
 
 ## Commands
@@ -30,4 +30,5 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 
 ## Pitfalls
 - `AutoTune` adds one to two pitch periods of latency (about 7-8 ms at A3) that the engine does not compensate.
+- The `AutoTune` detector's period pick, continuity and voicing constants trade octave-up against octave-down errors; re-measure breathy, second-harmonic-heavy and reverberant voices before changing one (ADR 0004).
 - A grain's window centre must not depend on the pitch ratio, or pitch changes shift the output pulses.
