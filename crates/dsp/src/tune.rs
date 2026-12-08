@@ -34,6 +34,28 @@ const FLEX_FADE_ST: f32 = 0.1;
 /// Retune Speed (ms) that Humanize 100 adds on the sustained part of a held note.
 const HUMANIZE_MAX_MS: f32 = 200.0;
 
+/// Detector: a shorter lag is taken as the period when its CMNDF dip is within
+/// `min(REL * deepest + ABS, MAX)` of the deepest dip.
+/// Relative, because a harmonic's dip sits far above a near-zero deepest dip, while in noisy or
+/// breathy voice the true period's dip is only somewhat shallower than its multiples'.
+const DIP_SLACK_REL: f32 = 1.5;
+const DIP_SLACK_ABS: f32 = 0.03;
+const DIP_SLACK_MAX: f32 = 0.13;
+/// The running period survives a deeper dip at a longer lag while its own is within this factor
+/// of it (a reverb tail an octave up dips several times shallower than the new note).
+const DIP_STAY_REL: f32 = 4.0;
+/// A shorter lag replaces the running period only if its dip is within this of the running one's.
+const OCTAVE_ESCAPE: f32 = 0.03;
+/// CMNDF dip depth below which a hop is voiced: to start a note, and to stay on the running pitch.
+const VOICED_ON: f32 = 0.30;
+const VOICED_HOLD: f32 = 0.35;
+/// Detector input RMS below which a hop is silence: an absolute floor (-66 dBFS, raw ungained mic
+/// takes sit far below full scale) and a fraction of the recent peak level, which decays at
+/// `LEVEL_DECAY_DB_S`, so a dying vowel tail is not tracked into the consonant that follows.
+const SILENCE_RMS: f32 = 0.0005;
+const SILENCE_REL: f32 = 0.01;
+const LEVEL_DECAY_DB_S: f32 = 20.0;
+
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -278,6 +300,7 @@ pub struct AutoTune {
 
     det_ring: [f32; DET_BUF_LEN],
     det_write: usize,
+    level_peak: f32,
     hop_counter: usize,
     unvoiced_s: f32,
 
@@ -355,6 +378,7 @@ impl AutoTune {
             det_lpf: MonoTptLp2::new(2000.0, sr),
             det_ring: [0.0; DET_BUF_LEN],
             det_write: 0,
+            level_peak: 0.0,
             hop_counter: 0,
             unvoiced_s: 0.0,
             voiced_valid: false,
@@ -424,6 +448,7 @@ impl AutoTune {
         self.det_lpf = MonoTptLp2::new(2000.0, sr);
         self.det_ring.fill(0.0);
         self.det_write = 0;
+        self.level_peak = 0.0;
         self.hop_counter = 0;
         self.unvoiced_s = 0.0;
         self.voiced_valid = false;
@@ -637,7 +662,9 @@ impl AutoTune {
         let hop_s = hop_len as f32 / sr;
         let (min_hz, max_hz) = self.input_type.freq_bounds();
 
-        let tau_min = ((fs_det / max_hz).floor() as usize).max(16);
+        // Search the same 15% past the range top that the final range check accepts, or a note
+        // at the edge has its dip cut off and reads as a multiple.
+        let tau_min = ((fs_det / (max_hz * 1.15)).floor() as usize).max(16);
         let tau_max = ((fs_det / min_hz).ceil() as usize).min(MAX_TAU_DET);
         let win_len = tau_max.clamp(256, MAX_TAU_DET);
         let a_start = DET_BUF_LEN - win_len;
@@ -653,14 +680,16 @@ impl AutoTune {
             sum_sq += s * s;
         }
         let rms = (sum_sq / win_len as f32).sqrt();
-        if rms < 0.003 {
+        self.level_peak =
+            rms.max(self.level_peak * 10.0_f32.powf(-LEVEL_DECAY_DB_S * hop_s / 20.0));
+        if rms < SILENCE_RMS.max(SILENCE_REL * self.level_peak) {
             self.on_unvoiced(hop_s);
             return;
         }
 
-        let mut cmndf = [1.0_f32; MAX_TAU_DET + 1];
+        let mut cmndf = [1.0_f32; MAX_TAU_DET + 2];
         let mut running_sum = 0.0_f32;
-        for tau in 1..=tau_max {
+        for tau in 1..=tau_max + 1 {
             let b = &win[a_start - tau..a_start - tau + win_len];
             let mut diff_sum = 0.0_f32;
             for j in 0..win_len {
@@ -675,67 +704,75 @@ impl AutoTune {
             };
         }
 
-        let mut first_tau = None;
-        let mut t = tau_min;
-        while t <= tau_max {
-            if cmndf[t] < 0.14 {
-                while t < tau_max && cmndf[t + 1] < cmndf[t] {
-                    t += 1;
-                }
-                first_tau = Some(t);
+        // Dips are judged at their parabola vertex: a period that falls between two lags (high
+        // notes are 20-40 lags long) would otherwise look shallower than its own multiples.
+        let dip = |t: usize| -> Option<(f32, f32)> {
+            let (s0, s1, s2) = (cmndf[t - 1], cmndf[t], cmndf[t + 1]);
+            if s1 >= s0 || s1 > s2 {
+                return None;
+            }
+            let delta = (0.5 * (s0 - s2) / (s0 - 2.0 * s1 + s2)).clamp(-0.5, 0.5);
+            Some((t as f32 + delta, s1 - 0.25 * (s0 - s2) * delta))
+        };
+        let mut deepest = f32::MAX;
+        for t in tau_min..=tau_max {
+            if let Some((_, v)) = dip(t) {
+                deepest = deepest.min(v);
+            }
+        }
+        // The period is the shortest lag whose dip is about as deep as the deepest one: multiples
+        // of the period dip just as low, and at note onsets or in breathy voice no dip is near
+        // zero, so an absolute threshold falls through to a multiple.
+        let slack = (DIP_SLACK_REL * deepest + DIP_SLACK_ABS).min(DIP_SLACK_MAX);
+        let mut pick = None;
+        for t in tau_min..=tau_max {
+            if let Some((tau, v)) = dip(t)
+                && v <= deepest + slack
+            {
+                pick = Some((tau, v));
                 break;
             }
-            t += 1;
         }
+        let Some((mut tau_exact, mut dip_val)) = pick else {
+            self.on_unvoiced(hop_s);
+            return;
+        };
 
-        let mut best_tau = tau_min;
-        let mut best_val = f32::MAX;
-        for (tau, &val) in cmndf.iter().enumerate().take(tau_max + 1).skip(tau_min) {
-            if val < best_val {
-                best_val = val;
-                best_tau = tau;
-            }
-        }
-
-        let mut chosen_tau = first_tau.unwrap_or(best_tau);
-        let mut chosen_val = cmndf[chosen_tau];
-
-        if self.voiced_valid && self.prev_tau >= tau_min as f32 && self.prev_tau <= tau_max as f32 {
-            let lo = ((self.prev_tau * 0.88).floor() as usize).clamp(tau_min, tau_max);
-            let hi = ((self.prev_tau * 1.12).ceil() as usize).clamp(tau_min, tau_max);
-            let mut c_tau = lo;
-            let mut c_val = f32::MAX;
-            for (tau, &val) in cmndf.iter().enumerate().take(hi + 1).skip(lo) {
-                if val < c_val {
-                    c_val = val;
-                    c_tau = tau;
+        // Continuity: stay on the running period while its dip is still good. Without this a
+        // vowel with a strong second harmonic flips an octave up whenever a pitch change smears
+        // the true dip, and a noisy hop drops to a multiple. The only way off a running multiple
+        // is a shorter pick that dips practically as deep (then the running one was an octave
+        // error, typically picked from the half-filled window of a note onset).
+        let mut continuous = false;
+        if self.voiced_valid {
+            let lo = ((self.prev_tau * 0.88).floor() as usize).max(tau_min);
+            let hi = ((self.prev_tau * 1.12).ceil() as usize).min(tau_max);
+            let mut near: Option<(f32, f32)> = None;
+            for t in lo..=hi {
+                if let Some((tau, v)) = dip(t)
+                    && near.is_none_or(|(_, nv)| v < nv)
+                {
+                    near = Some((tau, v));
                 }
             }
-            if c_val < 0.22 && (chosen_val >= 0.14 || c_val <= chosen_val * 1.45) {
-                chosen_tau = c_tau;
-                chosen_val = c_val;
+            if let Some((n_tau, n_val)) = near {
+                let keep = if n_tau < tau_exact {
+                    n_val <= (DIP_STAY_REL * deepest).min(deepest + 2.0 * DIP_SLACK_MAX)
+                } else {
+                    n_tau > tau_exact * 1.12 && dip_val > n_val + OCTAVE_ESCAPE
+                };
+                if keep {
+                    tau_exact = n_tau;
+                    dip_val = n_val;
+                }
             }
+            continuous = (tau_exact / self.prev_tau - 1.0).abs() <= 0.12;
         }
 
-        if first_tau.is_none() && chosen_val >= 0.26 {
+        if dip_val >= if continuous { VOICED_HOLD } else { VOICED_ON } {
             self.on_unvoiced(hop_s);
             return;
         }
-
-        let tau_exact = if chosen_tau > 1 && chosen_tau < tau_max {
-            let s0 = cmndf[chosen_tau - 1];
-            let s1 = cmndf[chosen_tau];
-            let s2 = cmndf[chosen_tau + 1];
-            let denom = 2.0 * (s0 - 2.0 * s1 + s2);
-            if denom.abs() > 1e-12 {
-                let delta = ((s0 - s2) / denom).clamp(-0.5, 0.5);
-                chosen_tau as f32 + delta
-            } else {
-                chosen_tau as f32
-            }
-        } else {
-            chosen_tau as f32
-        };
 
         let freq_hz = fs_det / tau_exact.max(1.0);
         if freq_hz < min_hz * 0.85 || freq_hz > max_hz * 1.15 {

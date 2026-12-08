@@ -14,7 +14,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - `src/eq.rs` — 8-band zero-alloc Cytomic TPT SVF `ParametricEq` (12/24 dB/oct cuts, Bell, Shelves, Notch, BandPass).
 - `src/fft.rs` — zero-alloc 2048-pt radix-2 FFT Pre/Post `SpectrumAnalyzer` (`128` log bins, `20 Hz..20 kHz`).
 - `src/simd.rs` — WASM SIMD128 + scalar kernels (`mix_add_gain`, `apply_gain_ramp`, `peak_and_sum_sq`).
-- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, one pitch-synchronous grain shifter: Formant reads grains at the Throat rate, Classic at the pitch ratio). Design and measurements: `docs/decisions/0002-autotune-grain-engine.md`; control law (Retune Speed, retargeting, Flex-Tune, Humanize, Natural Vibrato): `docs/decisions/0003-autotune-control-law.md`.
+- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, one pitch-synchronous grain shifter: Formant reads grains at the Throat rate, Classic at the pitch ratio). ADRs in `docs/decisions/`: `0002-autotune-grain-engine.md` (shifter), `0003-autotune-control-law.md` (Retune Speed, retargeting, Flex-Tune, Humanize, Natural Vibrato), `0004-autotune-shifter-interpolation-and-anchoring.md`, `0005-autotune-detector-period-pick.md`.
 - `src/engine.rs` — `Engine`, `Track`, `Clip`, `AudioAsset`, `FxKind`, `MASTER_TARGET_ID`, `MONITOR_TRACK_NONE`, `process_block_with_input`.
 
 ## Commands
@@ -30,6 +30,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 
 ## Pitfalls
 - `AutoTune` adds one to two pitch periods of latency (about 7-8 ms at A3) that the engine does not compensate.
+- The `AutoTune` detector's period pick, continuity and voicing constants trade octave-up against octave-down errors; re-measure breathy, second-harmonic-heavy and reverberant voices before changing one (ADR 0005).
 - A grain's window centre must not depend on the pitch ratio, or pitch changes shift the output pulses.
 - `AutoTune` grains are read with a 12-tap Kaiser sinc (`build_sinc`, `read_sinc`, beta 7; ADR 0004). Do not lower the tap count, the beta or the 64 phases without rerunning the HF floor and rate-not-1 image measurements; a 4-point cubic loses 2 dB at 12-20 kHz.
 - Tonal grains re-aim their read delay every sample so their pulse stays on the window peak when the ratio steps (`PsolaGrain::centre_delay`, `WARP_MAX`). Do not plan the read delay once at spawn.
