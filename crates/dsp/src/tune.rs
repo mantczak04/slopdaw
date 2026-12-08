@@ -13,6 +13,9 @@ const MAX_GRAINS: usize = 4;
 const CTRL_PERIOD: u32 = 16;
 /// Fraction of the measured epoch error corrected per grain (1.0 = snap, lower = smoother).
 const EPOCH_LOCK: f32 = 0.75;
+/// Largest change of a grain's read speed (input samples per output sample, relative to its
+/// nominal rate) used to keep its pulse on its window centre when the pitch ratio changes under it.
+const WARP_MAX: f32 = 0.2;
 /// Unvoiced time after which grains stop shifting (two detector hops: rides out a single missed
 /// hop, yet keeps consonants from being re-pitched for the whole note-memory holdover).
 const TONAL_HOLD_S: f32 = 0.01;
@@ -125,27 +128,93 @@ struct PsolaGrain {
     phase: f32,
     half_width: f32,
     read_delay: f32,
+    /// Tonal grains re-aim `read_delay` every sample so the analysis centre is read exactly when
+    /// the window peaks; unshifted pass-through keeps a fixed whole-sample tap.
+    anchored: bool,
+    /// Delay of the analysis centre now (grows one sample per sample).
+    centre_delay: f32,
+    /// Output period (samples) the grain was planned with.
+    out_period: f32,
     /// Input samples read per output sample (1 = formants untouched).
     rate: f32,
     gain: f32,
 }
 
+/// Taps of the fractional-delay interpolator (Kaiser-windowed sinc). Complex error against an
+/// ideal delay stays below -68 dB up to 12 kHz and -44 dB up to 16 kHz at 48 kHz; the 4-point
+/// cubic it replaced is at -10 dB at 16 kHz (3 dB droop) and modulated high harmonics by grain.
+const SINC_TAPS: usize = 12;
+/// Kernel rows per sample of fractional delay; neighbouring rows are blended linearly.
+const SINC_PHASES: usize = 64;
+/// Kaiser shape. Lower flattens the top octave, higher cuts the images a sweeping fractional
+/// delay (read rate != 1) makes of loud low harmonics: -70 dB at 5, -83 dB at 7 (cubic: -92 dB).
+const SINC_BETA: f32 = 7.0;
+type SincTable = [[f32; SINC_TAPS]; SINC_PHASES + 2];
+
+fn bessel_i0(x: f32) -> f32 {
+    let q = 0.25 * x * x;
+    let (mut sum, mut term) = (1.0_f32, 1.0_f32);
+    for k in 1..24 {
+        term *= q / (k * k) as f32;
+        sum += term;
+    }
+    sum
+}
+
+/// Kaiser-windowed sinc rows, one per fractional delay `p / SINC_PHASES`, each normalised to unit
+/// DC gain. Integer delays give an exact unit impulse (a lossless tap).
+fn build_sinc() -> SincTable {
+    let half = (SINC_TAPS / 2) as f32;
+    let norm = 1.0 / bessel_i0(SINC_BETA);
+    let mut table = [[0.0_f32; SINC_TAPS]; SINC_PHASES + 2];
+    for (p, row) in table.iter_mut().enumerate() {
+        let frac = p as f32 / SINC_PHASES as f32;
+        let mut sum = 0.0_f32;
+        for (k, slot) in row.iter_mut().enumerate() {
+            let x = k as f32 - half + frac;
+            let sinc = if x == x.round() {
+                if x == 0.0 { 1.0 } else { 0.0 }
+            } else {
+                (PI * x).sin() / (PI * x)
+            };
+            let r = x / half;
+            *slot = sinc * bessel_i0(SINC_BETA * (1.0 - r * r).max(0.0).sqrt()) * norm;
+            sum += *slot;
+        }
+        for slot in row.iter_mut() {
+            *slot /= sum;
+        }
+    }
+    table
+}
+
+/// Both channels read `delay` samples behind `write_pos` with one shared kernel row.
 #[inline(always)]
-fn read_cubic(buf: &[f32; DELAY_LEN], write_pos: usize, delay: f32) -> f32 {
-    let d = delay.clamp(2.0, (DELAY_LEN - 4) as f32);
-    let d_int = d.floor() as usize;
-    let t = d - d_int as f32;
-
-    let y0 = buf[(write_pos + DELAY_LEN - (d_int - 1)) & DELAY_MASK];
-    let y1 = buf[(write_pos + DELAY_LEN - d_int) & DELAY_MASK];
-    let y2 = buf[(write_pos + DELAY_LEN - (d_int + 1)) & DELAY_MASK];
-    let y3 = buf[(write_pos + DELAY_LEN - (d_int + 2)) & DELAY_MASK];
-
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * t + c2) * t + c1) * t + c0
+fn read_sinc(
+    table: &SincTable,
+    buf_l: &[f32; DELAY_LEN],
+    buf_r: &[f32; DELAY_LEN],
+    write_pos: usize,
+    delay: f32,
+) -> (f32, f32) {
+    let d = delay.clamp(
+        (SINC_TAPS / 2) as f32,
+        (DELAY_LEN - SINC_TAPS / 2 - 2) as f32,
+    );
+    let d_int = d as usize;
+    let pos = (d - d_int as f32) * SINC_PHASES as f32;
+    let p = pos as usize;
+    let w = pos - p as f32;
+    let (row0, row1) = (&table[p], &table[p + 1]);
+    let base = write_pos + DELAY_LEN - d_int - SINC_TAPS / 2;
+    let (mut l, mut r) = (0.0_f32, 0.0_f32);
+    for k in 0..SINC_TAPS {
+        let h = row0[k] + w * (row1[k] - row0[k]);
+        let i = (base + k) & DELAY_MASK;
+        l += h * buf_l[i];
+        r += h * buf_r[i];
+    }
+    (l, r)
 }
 
 #[inline]
@@ -238,6 +307,7 @@ pub struct AutoTune {
     inv_period: f32,
     inv_period_inc: f32,
 
+    sinc: SincTable,
     buf_l: [f32; DELAY_LEN],
     buf_r: [f32; DELAY_LEN],
     mono_buf: [f32; DELAY_LEN],
@@ -310,6 +380,7 @@ impl AutoTune {
             ratio_inc: 0.0,
             inv_period: 220.0 / sr,
             inv_period_inc: 0.0,
+            sinc: build_sinc(),
             buf_l: [0.0; DELAY_LEN],
             buf_r: [0.0; DELAY_LEN],
             mono_buf: [0.0; DELAY_LEN],
@@ -809,6 +880,9 @@ impl AutoTune {
                 phase: self.syn_phase,
                 half_width,
                 read_delay,
+                anchored: tonal,
+                centre_delay: d,
+                out_period,
                 rate,
                 // Keep loudness steady when the pulse rate or pulse length changes.
                 gain: (rate / shift).sqrt(),
@@ -850,11 +924,28 @@ impl AutoTune {
             if x < 1.0 {
                 let t = 1.0 - x;
                 let w = t * t * (3.0 - 2.0 * t) * grain.gain;
-                acc_l += read_cubic(&self.buf_l, self.write_pos, grain.read_delay) * w;
-                acc_r += read_cubic(&self.buf_r, self.write_pos, grain.read_delay) * w;
+                let (l, r) = read_sinc(
+                    &self.sinc,
+                    &self.buf_l,
+                    &self.buf_r,
+                    self.write_pos,
+                    grain.read_delay,
+                );
+                acc_l += l * w;
+                acc_r += r * w;
             }
             grain.phase += inc;
-            grain.read_delay += 1.0 - grain.rate;
+            if grain.anchored {
+                // The window peaks when `phase` reaches 1, which moves if the pitch ratio changed
+                // since the grain was planned; steer the read position so the pulse still arrives
+                // then, at a bounded speed so a large step cannot chirp the grain.
+                grain.centre_delay += 1.0;
+                let want = grain.centre_delay + grain.rate * (1.0 - grain.phase) * grain.out_period;
+                let free = grain.read_delay + 1.0 - grain.rate;
+                grain.read_delay = free + (want - free).clamp(-WARP_MAX, WARP_MAX);
+            } else {
+                grain.read_delay += 1.0 - grain.rate;
+            }
             if grain.phase >= 1.0 + grain.half_width {
                 grain.active = false;
             }
