@@ -13,6 +13,9 @@ const MAX_GRAINS: usize = 4;
 const CTRL_PERIOD: u32 = 16;
 /// Fraction of the measured epoch error corrected per grain (1.0 = snap, lower = smoother).
 const EPOCH_LOCK: f32 = 0.75;
+/// Largest change of a grain's read speed (input samples per output sample, relative to its
+/// nominal rate) used to keep its pulse on its window centre when the pitch ratio changes under it.
+const WARP_MAX: f32 = 0.1;
 /// Unvoiced time after which grains stop shifting (two detector hops: rides out a single missed
 /// hop, yet keeps consonants from being re-pitched for the whole note-memory holdover).
 const TONAL_HOLD_S: f32 = 0.01;
@@ -117,6 +120,13 @@ struct PsolaGrain {
     phase: f32,
     half_width: f32,
     read_delay: f32,
+    /// Tonal grains re-aim `read_delay` every sample so the analysis centre is read exactly when
+    /// the window peaks; unshifted pass-through keeps a fixed whole-sample tap.
+    anchored: bool,
+    /// Delay of the analysis centre now (grows one sample per sample).
+    centre_delay: f32,
+    /// Output period (samples) the grain was planned with.
+    out_period: f32,
     /// Input samples read per output sample (1 = formants untouched).
     rate: f32,
     gain: f32,
@@ -844,6 +854,9 @@ impl AutoTune {
                 phase: self.syn_phase,
                 half_width,
                 read_delay,
+                anchored: tonal,
+                centre_delay: d,
+                out_period,
                 rate,
                 // Keep loudness steady when the pulse rate or pulse length changes.
                 gain: (rate / shift).sqrt(),
@@ -896,7 +909,17 @@ impl AutoTune {
                 acc_r += r * w;
             }
             grain.phase += inc;
-            grain.read_delay += 1.0 - grain.rate;
+            if grain.anchored {
+                // The window peaks when `phase` reaches 1, which moves if the pitch ratio changed
+                // since the grain was planned; steer the read position so the pulse still arrives
+                // then, at a bounded speed so a large step cannot chirp the grain.
+                grain.centre_delay += 1.0;
+                let want = grain.centre_delay + grain.rate * (1.0 - grain.phase) * grain.out_period;
+                let free = grain.read_delay + 1.0 - grain.rate;
+                grain.read_delay = free + (want - free).clamp(-WARP_MAX, WARP_MAX);
+            } else {
+                grain.read_delay += 1.0 - grain.rate;
+            }
             if grain.phase >= 1.0 + grain.half_width {
                 grain.active = false;
             }
