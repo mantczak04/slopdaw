@@ -1,7 +1,7 @@
 # 0002: Auto-Tune Uses One Pitch-Synchronous Grain Engine
 
 - **Date**: 2026-12-08
-- **Status**: Accepted
+- **Status**: Accepted; decision 5 (note retargeting) superseded by 0003, grain interpolation refined by 0004, detector period pick by 0005
 
 ## Context
 
@@ -19,7 +19,7 @@ The first Auto-Tune (`crates/dsp/src/tune.rs`) ran two shifters: a dual-tap resa
 2. **Output pitch is set directly.** The detected pitch is ramped per sample across each hop; the correction follows `target - detected` with the Retune Speed time constant; the mark rate is `detected + correction + transpose`. At Retune Speed 0 the two detector terms cancel, so the output sits on the scale note regardless of detector lag or noise. The Flex-Tune pull and Natural Vibrato terms are ramped across the hop the same way, since they multiply straight into the correction.
 3. **Analysis marks are locked, not picked.** Each grain's centre is the previous centre moved by whole input periods, then pulled 75% of the way to the energy centre of that period (phase of the period-rate component of `x^2`). This is sub-sample smooth and keeps period-estimate error out of the output pitch.
 4. **Unvoiced input passes through** as unity-rate grains on a whole-sample tap (lossless: no pitch shift and no Throat), switched after two unvoiced hops (10 ms) rather than the 80 ms note-memory holdover.
-5. **Note retargeting**: a scale note that is clearly closer (0.7 st margin) wins at once; a marginal win must persist 45 ms.
+5. **Note retargeting**: a scale note that is clearly closer (0.7 st margin) wins at once; a marginal win must persist 45 ms. *(Superseded by 0003: 0.25 st wins at once, a lead over 0.12 st must persist 30 ms.)*
 
 ## Alternatives Considered
 
