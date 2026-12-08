@@ -31,3 +31,5 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 ## Pitfalls
 - `AutoTune` adds one to two pitch periods of latency (about 7-8 ms at A3) that the engine does not compensate.
 - A grain's window centre must not depend on the pitch ratio, or pitch changes shift the output pulses.
+- `AutoTune` grains are read with a 12-tap Kaiser sinc (`build_sinc`, `read_sinc`, beta 7; ADR 0004). Do not lower the tap count, the beta or the 64 phases without rerunning the HF floor and rate-not-1 image measurements; a 4-point cubic loses 2 dB at 12-20 kHz.
+- Tonal grains re-aim their read delay every sample so their pulse stays on the window peak when the ratio steps (`PsolaGrain::centre_delay`, `WARP_MAX`). Do not plan the read delay once at spawn.
