@@ -19,9 +19,17 @@ const TONAL_HOLD_S: f32 = 0.01;
 /// Longest pitch period (samples) the shifters are sized for.
 const MAX_PERIOD: f32 = 1200.0;
 /// A closer scale note must stay closer for this long before a vibrato-sized excursion retargets.
-const NOTE_SWITCH_HOLD_S: f32 = 0.045;
+const NOTE_SWITCH_HOLD_S: f32 = 0.03;
+/// Margin (semitones) a closer scale note needs before its hold time starts counting.
+const NOTE_SWITCH_MIN_ST: f32 = 0.12;
 /// Margin (semitones) by which a closer scale note retargets immediately.
-const NOTE_SWITCH_NOW_ST: f32 = 0.7;
+const NOTE_SWITCH_NOW_ST: f32 = 0.25;
+/// Retune Speed (ms) per correction time constant: a step is 98% corrected after Retune Speed.
+const RETUNE_MS_PER_TAU: f32 = 4.0;
+/// Width (semitones at Flex-Tune 0) over which correction fades out past the Flex-Tune zone.
+const FLEX_FADE_ST: f32 = 0.1;
+/// Retune Speed (ms) that Humanize 100 adds on the sustained part of a held note.
+const HUMANIZE_MAX_MS: f32 = 200.0;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
@@ -145,12 +153,9 @@ fn note_in_mask(note: f32, mask: u16) -> bool {
     (mask & (1 << (note.round() as i32).rem_euclid(12))) != 0
 }
 
-/// Nearest enabled scale note to `midi` (`midi` itself when no note is enabled).
+/// Nearest enabled scale note to `midi` (`mask` must not be empty).
 #[inline]
 fn nearest_scale_midi(midi: f32, mask: u16) -> f32 {
-    if mask == 0 {
-        return midi;
-    }
     let center = midi.round() as i32;
     let mut best_note = midi;
     let mut best_dist = f32::MAX;
@@ -209,12 +214,11 @@ pub struct AutoTune {
 
     voiced_valid: bool,
     prev_tau: f32,
-    prev_midi: f32,
-    has_prev_midi: bool,
     prev_target_midi: Option<f32>,
     switch_pending_s: f32,
     note_hold_s: f32,
     pitch_slow: f32,
+    pitch_centre: f32,
 
     // Per-sample control path
     in_midi: f32,
@@ -285,12 +289,11 @@ impl AutoTune {
             unvoiced_s: 0.0,
             voiced_valid: false,
             prev_tau: 0.0,
-            prev_midi: 69.0,
-            has_prev_midi: false,
             prev_target_midi: None,
             switch_pending_s: 0.0,
             note_hold_s: 0.0,
             pitch_slow: 69.0,
+            pitch_centre: 69.0,
             in_midi: 57.0,
             midi_inc: 0.0,
             target_note: 57.0,
@@ -354,12 +357,11 @@ impl AutoTune {
         self.unvoiced_s = 0.0;
         self.voiced_valid = false;
         self.prev_tau = 0.0;
-        self.prev_midi = 69.0;
-        self.has_prev_midi = false;
         self.prev_target_midi = None;
         self.switch_pending_s = 0.0;
         self.note_hold_s = 0.0;
         self.pitch_slow = 69.0;
+        self.pitch_centre = 69.0;
         self.in_midi = 57.0;
         self.midi_inc = 0.0;
         self.target_note = 57.0;
@@ -481,12 +483,15 @@ impl AutoTune {
     }
 
     /// One-pole coefficient pulling the correction toward the scale note (1.0 = instant).
+    /// Retune Speed is the time to (nearly) complete a correction, so the time constant is a
+    /// quarter of it; Humanize lengthens it on the sustained part of held notes.
     #[inline]
     fn retune_coeff(&self, sr: f32) -> f32 {
-        let base_s = self.retune_speed_ms * if self.classic_mode { 0.00075 } else { 0.001 };
+        let base_ms = self.retune_speed_ms * if self.classic_mode { 0.75 } else { 1.0 };
         let hold = ((self.note_hold_s - 0.14) / 0.35).clamp(0.0, 1.0);
-        let tau_s = base_s + self.humanize * 0.01 * hold * 0.160;
-        if tau_s < 0.0005 {
+        let retune_ms = base_ms + self.humanize * 0.01 * hold * HUMANIZE_MAX_MS;
+        let tau_s = retune_ms * 0.001 / RETUNE_MS_PER_TAU;
+        if tau_s < 0.0001 {
             1.0
         } else {
             one_pole_coeff(tau_s, sr)
@@ -495,14 +500,20 @@ impl AutoTune {
 
     /// Scale note to correct toward. A closer note wins at once when it is clearly closer (a new
     /// sung note); a marginal win must persist, so vibrato across a note boundary does not flip
-    /// the target every cycle.
+    /// the target every cycle. With every note bypassed the nearest semitone is tracked (for the
+    /// meters and note-hold timing) but not corrected toward.
     #[inline]
-    fn select_target(&mut self, midi: f32, hyst_st: f32, hop_s: f32) -> f32 {
-        let best = nearest_scale_midi(midi, self.note_mask);
+    fn select_target(&mut self, midi: f32, hop_s: f32) -> f32 {
+        let mask = if self.note_mask == 0 {
+            0x0FFF
+        } else {
+            self.note_mask
+        };
+        let best = nearest_scale_midi(midi, mask);
         let target = match self.prev_target_midi {
-            Some(cur) if cur != best && note_in_mask(cur, self.note_mask) => {
+            Some(cur) if cur != best && note_in_mask(cur, mask) => {
                 let margin = (midi - cur).abs() - (midi - best).abs();
-                if margin > hyst_st {
+                if margin > NOTE_SWITCH_MIN_ST {
                     self.switch_pending_s += hop_s;
                 } else {
                     self.switch_pending_s = 0.0;
@@ -519,6 +530,33 @@ impl AutoTune {
             self.switch_pending_s = 0.0;
         }
         target
+    }
+
+    /// Flex-Tune: share of the correction applied at `midi`. Correction only acts inside a zone
+    /// around the target that shrinks as Flex-Tune rises (the whole span to the midpoint toward
+    /// the neighbouring scale note at 0, nothing at 100); outside it the voice passes through.
+    #[inline]
+    fn flex_pull(&self, midi: f32, target: f32) -> f32 {
+        let keep = 1.0 - self.flex_tune * 0.01;
+        if keep >= 1.0 {
+            return 1.0;
+        }
+        let up = midi >= target;
+        let mut gap = 12.0;
+        for step in 1..12 {
+            let n = target + if up { step as f32 } else { -(step as f32) };
+            if note_in_mask(n, self.note_mask) {
+                gap = step as f32;
+                break;
+            }
+        }
+        let zone = 0.5 * gap * keep * keep;
+        let fade = FLEX_FADE_ST * keep;
+        if fade <= 1e-4 {
+            return 0.0;
+        }
+        let t = ((zone + fade - (midi - target).abs()) / fade).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     fn run_yin_hop(&mut self, sr: f32) {
@@ -640,21 +678,7 @@ impl AutoTune {
         self.unvoiced_s = 0.0;
         self.prev_tau = tau_exact;
 
-        let pitch_vel_norm = if self.has_prev_midi {
-            let vel = ((midi - self.prev_midi) / hop_s.max(1e-4)).abs();
-            (vel / 35.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.prev_midi = midi;
-        self.has_prev_midi = true;
-
-        let hyst = if self.classic_mode {
-            0.12
-        } else {
-            0.12 + (self.flex_tune * 0.01) * 0.10
-        };
-        let target = self.select_target(midi, hyst, hop_s);
+        let target = self.select_target(midi, hop_s);
         if let Some(prev_t) = self.prev_target_midi
             && (prev_t - target).abs() < 0.1
         {
@@ -662,22 +686,24 @@ impl AutoTune {
         } else {
             self.note_hold_s = 0.0;
             self.pitch_slow = midi;
+            self.pitch_centre = midi;
         }
         self.prev_target_midi = Some(target);
 
-        let slow_alpha = one_pole_coeff(0.12, 1.0 / hop_s.max(1e-4));
+        // Vibrato is the pitch minus its centre (two 80 ms poles: 89% of a 5.5 Hz vibrato).
+        let slow_alpha = one_pole_coeff(0.08, 1.0 / hop_s.max(1e-4));
         self.pitch_slow += (midi - self.pitch_slow) * slow_alpha;
-        let vib_st = (midi - self.pitch_slow).clamp(-1.5, 1.5);
+        self.pitch_centre += (self.pitch_slow - self.pitch_centre) * slow_alpha;
+        let vib_st = (midi - self.pitch_centre).clamp(-1.5, 1.5);
         let hold_vib_ramp = ((self.note_hold_s - 0.10) / 0.12).clamp(0.0, 1.0);
 
         let pull_scale = if self.classic_mode {
             1.0
         } else {
-            let dev = (midi - target).abs();
-            let t = ((dev - 0.18) / (0.52 - 0.18)).clamp(0.0, 1.0);
-            let ss = t * t * (3.0 - 2.0 * t);
-            (1.0 - (self.flex_tune * 0.01) * (0.72 * ss + 0.28 * pitch_vel_norm)).clamp(0.10, 1.0)
+            self.flex_pull(midi, target)
         };
+        // Natural Vibrato scales the sung vibrato depth (-12 removes it, +12 doubles it) before
+        // correction, so it acts with every scale note bypassed and vanishes at Retune Speed 0.
         let vib_term = (self.natural_vibrato / 12.0) * vib_st * hold_vib_ramp;
         // Everything multiplied into the per-sample correction glides across the hop; a per-hop
         // step in any of them is an audible pitch staircase at fast Retune Speeds.
@@ -706,7 +732,6 @@ impl AutoTune {
         self.unvoiced_s += hop_s;
         if self.unvoiced_s > 0.08 {
             self.voiced_valid = false;
-            self.has_prev_midi = false;
             self.prev_target_midi = None;
             self.switch_pending_s = 0.0;
             self.note_hold_s = 0.0;
@@ -887,8 +912,12 @@ impl AutoTune {
                 self.vib_term += self.vib_inc;
             }
             if self.voiced_valid {
-                let desired = ((self.target_note - self.in_midi) * self.pull_scale + self.vib_term)
-                    .clamp(-6.0, 6.0);
+                let desired = if self.note_mask == 0 {
+                    0.0
+                } else {
+                    ((self.target_note - self.in_midi - self.vib_term) * self.pull_scale)
+                        .clamp(-6.0, 6.0)
+                };
                 self.corr_st += (desired - self.corr_st) * self.corr_coeff;
             } else {
                 self.corr_st -= self.corr_st * release_c;
@@ -896,7 +925,7 @@ impl AutoTune {
             self.transpose_smooth += (self.transpose - self.transpose_smooth) * tr_c;
 
             if self.ctrl_tick == 0 {
-                let ratio = ((self.corr_st + self.transpose_smooth) * (1.0 / 12.0))
+                let ratio = ((self.corr_st + self.vib_term + self.transpose_smooth) * (1.0 / 12.0))
                     .exp2()
                     .clamp(0.35, 2.85);
                 let inv_period = (self.detune_hz * ((self.in_midi - 69.0) * (1.0 / 12.0)).exp2()
