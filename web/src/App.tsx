@@ -2,6 +2,7 @@ import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-j
 import type { MicChannelMode } from "./audio/AudioEngineClient";
 import {
   MASTER_TRACK_ID,
+  MAX_TRACKS,
   readTelemetryMicClip,
   readTelemetryMicPeakL,
   readTelemetryMicPeakR,
@@ -12,17 +13,31 @@ import {
 import { TimelineRenderer, TRACK_HEIGHT_PX } from "./render/TimelineRenderer";
 import { ProjectController, type ClipState } from "./state/project";
 import { FxPanel } from "./ui/FxPanel";
+import {
+  MixerConsole,
+  type ConsoleMasterMeterRefs,
+  type ConsoleTrackMeterRefs,
+} from "./ui/MixerConsole";
 import "./ui/styles.css";
+
+const MIN_SPP = 16;
+const MAX_SPP = 20_000;
 
 function formatDb(db: number): string {
   if (db <= -59.5) return "-inf";
   return `${db >= 0 ? "+" : ""}${db.toFixed(1)}`;
 }
 
-function formatPan(pan: number): string {
-  if (Math.abs(pan) < 0.02) return "C";
-  const pct = Math.round(Math.abs(pan) * 100);
-  return pan < 0 ? `L${pct}` : `R${pct}`;
+function ampToMeterNorm(amp: number): number {
+  if (amp <= 1e-4) return 0;
+  const db = 20 * Math.log10(amp);
+  return Math.max(0, Math.min(1, (db + 60) / 60));
+}
+
+function ampToDbText(amp: number): string {
+  if (amp <= 1e-4) return "-inf";
+  const db = 20 * Math.log10(amp);
+  return db >= 0 ? `+${db.toFixed(1)}` : db.toFixed(1);
 }
 
 function formatTimeBarBeat(sample: number, sr: number, bpm: number): string {
@@ -43,11 +58,19 @@ function isTextEditingTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+function updateHold(cur: number, prev: number, framesLeft: number): [number, number] {
+  if (cur >= prev) return [cur, 45];
+  if (framesLeft > 0) return [prev, framesLeft - 1];
+  const decayed = prev * 0.93;
+  return [decayed < 1e-4 ? 0 : decayed, 0];
+}
+
 export default function App() {
   const project = new ProjectController();
 
   const [scrollSamples, setScrollSamples] = createSignal(0);
   const [samplesPerPixel, setSamplesPerPixel] = createSignal(600);
+  const [mixerOpen, setMixerOpen] = createSignal(true);
   const [rendererBackend, setRendererBackend] = createSignal<string>("Init...");
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [rulerWidth, setRulerWidth] = createSignal(900);
@@ -62,14 +85,28 @@ export default function App() {
   let canvasEl: HTMLCanvasElement | undefined;
   let fileInputEl: HTMLInputElement | undefined;
   let timeReadoutEl: HTMLDivElement | undefined;
-  let masterMeterL: HTMLDivElement | undefined;
-  let masterMeterR: HTMLDivElement | undefined;
+  let rulerPlayheadEl: HTMLDivElement | undefined;
+  let masterMiniMeterL: HTMLDivElement | undefined;
+  let masterMiniMeterR: HTMLDivElement | undefined;
   let micMeterL: HTMLDivElement | undefined;
   let micMeterR: HTMLDivElement | undefined;
   let micClipEl: HTMLButtonElement | undefined;
   let micClipLatched = false;
-  const trackMeterL = new Map<number, HTMLDivElement>();
-  const trackMeterR = new Map<number, HTMLDivElement>();
+
+  const trackHeaderMeterL = new Map<number, HTMLDivElement>();
+  const trackHeaderMeterR = new Map<number, HTMLDivElement>();
+  const consoleTrackMeters = new Map<number, ConsoleTrackMeterRefs>();
+  let consoleMasterMeters: ConsoleMasterMeterRefs | null = null;
+
+  const trackHoldL = new Float32Array(MAX_TRACKS);
+  const trackHoldR = new Float32Array(MAX_TRACKS);
+  const trackHoldFramesL = new Uint8Array(MAX_TRACKS);
+  const trackHoldFramesR = new Uint8Array(MAX_TRACKS);
+  let masterHoldL = 0;
+  let masterHoldR = 0;
+  let masterHoldFramesL = 0;
+  let masterHoldFramesR = 0;
+  let masterClipLatched = false;
 
   let dragClip: {
     trackId: number;
@@ -106,6 +143,77 @@ export default function App() {
     return ticks;
   });
 
+  const rulerLoopStyle = createMemo(() => {
+    if (!project.loopEnabled()) return null;
+    const start = project.loopStartSample();
+    const end = project.loopEndSample();
+    if (end <= start) return null;
+    const scroll = scrollSamples();
+    const spp = samplesPerPixel();
+    const width = rulerWidth();
+    const x0 = (start - scroll) / spp;
+    const x1 = (end - scroll) / spp;
+    if (x1 < 0 || x0 > width) return null;
+    const left = Math.max(0, x0);
+    const right = Math.min(width, x1);
+    return { left: `${left}px`, width: `${Math.max(2, right - left)}px` };
+  });
+
+  const visibleClipLabels = createMemo(() => {
+    const scroll = scrollSamples();
+    const spp = samplesPerPixel();
+    const width = rulerWidth();
+    const labels: { id: number; name: string; leftPx: number; topPx: number; maxWidthPx: number }[] = [];
+    for (let tIdx = 0; tIdx < project.tracks.length; tIdx++) {
+      const track = project.tracks[tIdx]!;
+      for (const clip of track.clips) {
+        const x0 = (clip.startSample - scroll) / spp;
+        const x1 = (clip.startSample + clip.lengthSamples - scroll) / spp;
+        if (x1 < 0 || x0 > width || x1 - x0 < 30) continue;
+        const leftPx = Math.max(4, x0 + 6);
+        const maxWidthPx = Math.min(x1, width) - leftPx - 6;
+        if (maxWidthPx < 18) continue;
+        labels.push({
+          id: clip.id,
+          name: clip.name,
+          leftPx,
+          topPx: tIdx * TRACK_HEIGHT_PX + 4,
+          maxWidthPx,
+        });
+      }
+    }
+    return labels;
+  });
+
+  const zoomSliderVal = () => Math.log(samplesPerPixel() / MIN_SPP) / Math.log(MAX_SPP / MIN_SPP);
+
+  const setZoomFromNorm = (t: number) => {
+    const u = Math.max(0, Math.min(1, t));
+    const nextSpp = MIN_SPP * Math.pow(MAX_SPP / MIN_SPP, u);
+    const centerSample = scrollSamples() + rulerWidth() * 0.5 * samplesPerPixel();
+    setSamplesPerPixel(nextSpp);
+    setScrollSamples(Math.max(0, centerSample - rulerWidth() * 0.5 * nextSpp));
+  };
+
+  const fitTimelineToProject = () => {
+    let maxEnd = 0;
+    for (const track of project.tracks) {
+      for (const clip of track.clips) {
+        const end = clip.startSample + clip.lengthSamples;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    if (maxEnd <= 0) {
+      setSamplesPerPixel(600);
+      setScrollSamples(0);
+      return;
+    }
+    const width = Math.max(320, rulerWidth() - 32);
+    const spp = Math.max(MIN_SPP, Math.min(MAX_SPP, maxEnd / width));
+    setSamplesPerPixel(spp);
+    setScrollSamples(0);
+  };
+
   onMount(() => {
     if (!canvasEl) return;
     const renderer = new TimelineRenderer(canvasEl);
@@ -127,24 +235,64 @@ export default function App() {
       const tel = project.audio.telemetry;
       const playhead = readTelemetryPlayhead(tel);
       const isPlaying = readTelemetryPlaying(tel);
+      const scroll = scrollSamples();
+      const spp = samplesPerPixel();
+      const width = rulerWidth();
 
-      // Update playhead readout & meters directly on DOM nodes (zero SolidJS reactivity in rAF)
+      // Update playhead readout, ruler cap & meters directly on DOM nodes (zero SolidJS reactivity in rAF)
       if (timeReadoutEl) {
         timeReadoutEl.textContent = formatTimeBarBeat(playhead, project.audio.sampleRate, project.bpm());
       }
-      if (masterMeterL) {
-        const v = Math.min(1, tel[3] ?? 0);
-        masterMeterL.style.transform = `scaleX(${v})`;
+      if (rulerPlayheadEl) {
+        const playX = (playhead - scroll) / spp;
+        if (playX >= -6 && playX <= width + 6) {
+          rulerPlayheadEl.style.display = "block";
+          rulerPlayheadEl.style.transform = `translateX(${playX}px)`;
+        } else {
+          rulerPlayheadEl.style.display = "none";
+        }
       }
-      if (masterMeterR) {
-        const v = Math.min(1, tel[4] ?? 0);
-        masterMeterR.style.transform = `scaleX(${v})`;
+
+      const mPeakL = tel[3] ?? 0;
+      const mPeakR = tel[4] ?? 0;
+      const mRmsL = tel[5] ?? 0;
+      const mRmsR = tel[6] ?? 0;
+      if (masterMiniMeterL) {
+        masterMiniMeterL.style.transform = `scaleX(${ampToMeterNorm(mPeakL)})`;
       }
+      if (masterMiniMeterR) {
+        masterMiniMeterR.style.transform = `scaleX(${ampToMeterNorm(mPeakR)})`;
+      }
+
+      [masterHoldL, masterHoldFramesL] = updateHold(mPeakL, masterHoldL, masterHoldFramesL);
+      [masterHoldR, masterHoldFramesR] = updateHold(mPeakR, masterHoldR, masterHoldFramesR);
+      if (mPeakL >= 0.99 || mPeakR >= 0.99) {
+        masterClipLatched = true;
+      }
+
+      if (consoleMasterMeters) {
+        const m = consoleMasterMeters;
+        const holdNormL = ampToMeterNorm(masterHoldL);
+        const holdNormR = ampToMeterNorm(masterHoldR);
+        m.peakL.style.transform = `scaleY(${ampToMeterNorm(mPeakL)})`;
+        m.peakR.style.transform = `scaleY(${ampToMeterNorm(mPeakR)})`;
+        m.rmsL.style.transform = `scaleY(${ampToMeterNorm(mRmsL)})`;
+        m.rmsR.style.transform = `scaleY(${ampToMeterNorm(mRmsR)})`;
+        m.holdL.style.bottom = `${(holdNormL * 100).toFixed(1)}%`;
+        m.holdL.style.opacity = holdNormL > 0 ? "1" : "0";
+        m.holdR.style.bottom = `${(holdNormR * 100).toFixed(1)}%`;
+        m.holdR.style.opacity = holdNormR > 0 ? "1" : "0";
+        m.rmsReadout.textContent = ampToDbText(Math.max(mRmsL, mRmsR));
+        m.peakReadout.textContent = ampToDbText(Math.max(masterHoldL, masterHoldR));
+        m.clipBadge.textContent = masterClipLatched ? "CLIP" : "SAFE";
+        m.clipBadge.classList.toggle("clipped", masterClipLatched);
+      }
+
       if (micMeterL) {
-        micMeterL.style.transform = `scaleX(${Math.min(1, readTelemetryMicPeakL(tel))})`;
+        micMeterL.style.transform = `scaleX(${ampToMeterNorm(readTelemetryMicPeakL(tel))})`;
       }
       if (micMeterR) {
-        micMeterR.style.transform = `scaleX(${Math.min(1, readTelemetryMicPeakR(tel))})`;
+        micMeterR.style.transform = `scaleX(${ampToMeterNorm(readTelemetryMicPeakR(tel))})`;
       }
       if (micClipEl) {
         if (readTelemetryMicClip(tel)) {
@@ -152,21 +300,48 @@ export default function App() {
         }
         micClipEl.classList.toggle("clipped", micClipLatched);
       }
-      for (const [trackId, elL] of trackMeterL) {
+
+      for (const [trackId, elL] of trackHeaderMeterL) {
         const base = TELEMETRY_HEADER + trackId * 4;
-        elL.style.transform = `scaleX(${Math.min(1, tel[base] ?? 0)})`;
-        const elR = trackMeterR.get(trackId);
-        if (elR) elR.style.transform = `scaleX(${Math.min(1, tel[base + 1] ?? 0)})`;
+        elL.style.transform = `scaleX(${ampToMeterNorm(tel[base] ?? 0)})`;
+        const elR = trackHeaderMeterR.get(trackId);
+        if (elR) elR.style.transform = `scaleX(${ampToMeterNorm(tel[base + 1] ?? 0)})`;
       }
+
+      for (const [trackId, refs] of consoleTrackMeters) {
+        if (trackId < 0 || trackId >= MAX_TRACKS) continue;
+        const base = TELEMETRY_HEADER + trackId * 4;
+        const pL = tel[base] ?? 0;
+        const pR = tel[base + 1] ?? 0;
+        const rL = tel[base + 2] ?? 0;
+        const rR = tel[base + 3] ?? 0;
+        const [nHoldL, nFramesL] = updateHold(pL, trackHoldL[trackId] ?? 0, trackHoldFramesL[trackId] ?? 0);
+        const [nHoldR, nFramesR] = updateHold(pR, trackHoldR[trackId] ?? 0, trackHoldFramesR[trackId] ?? 0);
+        trackHoldL[trackId] = nHoldL;
+        trackHoldR[trackId] = nHoldR;
+        trackHoldFramesL[trackId] = nFramesL;
+        trackHoldFramesR[trackId] = nFramesR;
+
+        const holdNormL = ampToMeterNorm(nHoldL);
+        const holdNormR = ampToMeterNorm(nHoldR);
+        refs.peakL.style.transform = `scaleY(${ampToMeterNorm(pL)})`;
+        refs.peakR.style.transform = `scaleY(${ampToMeterNorm(pR)})`;
+        refs.rmsL.style.transform = `scaleY(${ampToMeterNorm(rL)})`;
+        refs.rmsR.style.transform = `scaleY(${ampToMeterNorm(rR)})`;
+        refs.holdL.style.bottom = `${(holdNormL * 100).toFixed(1)}%`;
+        refs.holdL.style.opacity = holdNormL > 0 ? "1" : "0";
+        refs.holdR.style.bottom = `${(holdNormR * 100).toFixed(1)}%`;
+        refs.holdR.style.opacity = holdNormR > 0 ? "1" : "0";
+      }
+
       if (isPlaying !== project.playing()) {
-        // Keep UI button synced if engine state changed
         project.setPlayingUi(isPlaying);
       }
 
       renderer.render(
         {
-          scrollSamples: scrollSamples(),
-          samplesPerPixel: samplesPerPixel(),
+          scrollSamples: scroll,
+          samplesPerPixel: spp,
           sampleRate: project.audio.sampleRate,
           bpm: project.bpm(),
           playheadSample: playhead,
@@ -216,11 +391,13 @@ export default function App() {
       } else if (e.code === "Enter" || e.code === "Home") {
         e.preventDefault();
         void project.stopAndReturnToZero();
-      } else if (e.key === "l" || e.key === "L") {
+      } else if ((e.key === "l" || e.key === "L") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         project.toggleLoop();
-      } else if (e.key === "c" || e.key === "C") {
+      } else if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         project.toggleMetronome();
-      } else if (e.key === "r" || e.key === "R") {
+      } else if ((e.key === "x" || e.key === "X") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        setMixerOpen((v) => !v);
+      } else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         void project.toggleRecord();
       } else if (e.key === "Delete" || e.key === "Backspace") {
@@ -380,7 +557,7 @@ export default function App() {
       const rect = canvasEl?.getBoundingClientRect();
       const cursorX = rect ? Math.max(0, e.clientX - rect.left) : 0;
       const prevSpp = samplesPerPixel();
-      const nextSpp = Math.max(16, Math.min(20_000, prevSpp * factor));
+      const nextSpp = Math.max(MIN_SPP, Math.min(MAX_SPP, prevSpp * factor));
       const anchorSample = scrollSamples() + cursorX * prevSpp;
       setSamplesPerPixel(nextSpp);
       setScrollSamples(Math.max(0, anchorSample - cursorX * nextSpp));
@@ -412,138 +589,199 @@ export default function App() {
   return (
     <div class="daw-shell">
       <header class="transport-bar">
-        <div class="brand">
-          <span>SLOPDAW</span>
-          <span class="brand-ver">v0.1</span>
+        {/* Left Zone: Brand, Import/Demo, Undo/Redo */}
+        <div class="transport-left">
+          <div class="brand">
+            <span class="brand-led" />
+            <span>SLOPDAW</span>
+          </div>
+
+          <div class="btn-group">
+            <button class="btn" title="Import Audio File" onClick={() => fileInputEl?.click()}>
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M2 4.5h4.2l1.3 1.5H14v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5z" />
+              </svg>
+              <span>Import</span>
+            </button>
+            <button class="btn subtle" title="Load Built-in Demo Beat" onClick={() => void project.loadDemoBeat()}>
+              Demo
+            </button>
+            <input
+              ref={fileInputEl}
+              type="file"
+              accept="audio/*"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => {
+                if (e.currentTarget.files && e.currentTarget.files.length > 0) {
+                  void project.importFiles(e.currentTarget.files);
+                  e.currentTarget.value = "";
+                }
+              }}
+            />
+          </div>
+
+          <div class="btn-seg-group">
+            <button
+              class="btn-seg"
+              disabled={!project.history.canUndo()}
+              title={project.history.undoLabel() ? `Undo ${project.history.undoLabel()} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+              onClick={() => project.undo()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M5 6H2V3M2 6a6 6 0 1 1 1.5 5.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              class="btn-seg"
+              disabled={!project.history.canRedo()}
+              title={project.history.redoLabel() ? `Redo ${project.history.redoLabel()} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
+              onClick={() => project.redo()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M11 6h3V3M14 6a6 6 0 1 0-1.5 5.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        <div class="btn-group">
-          <button class="btn" title="Stop & Return to Zero (Enter)" onClick={() => void project.stopAndReturnToZero()}>
-            |&lt;
-          </button>
-          <button
-            class={`btn ${project.playing() ? "playing" : ""}`}
-            title="Play / Pause (Space)"
-            onClick={() => void project.togglePlay()}
-          >
-            {project.playing() ? "Pause" : "Play"}
-          </button>
-          <button
-            class={`btn rec-btn ${project.recording() ? "recording" : ""}`}
-            title="Record / Stop (R)"
-            onClick={() => void project.toggleRecord()}
-          >
-            {project.recording() ? "● Stop Rec" : "● Rec"}
-          </button>
-          <button
-            class={`btn ${project.loopEnabled() ? "active" : ""}`}
-            title="Toggle Loop (L)"
-            onClick={() => project.toggleLoop()}
-          >
-            Loop
-          </button>
-          <button
-            class={`btn ${project.metronome() ? "active" : ""}`}
-            title="Toggle Metronome (C)"
-            onClick={() => project.toggleMetronome()}
-          >
-            Click
-          </button>
+        {/* Center Zone: Hardware LCD Transport Well */}
+        <div class="transport-lcd">
+          <div class="lcd-btn-group">
+            <button
+              class="lcd-btn"
+              title="Stop & Return to Zero (Enter)"
+              onClick={() => void project.stopAndReturnToZero()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <rect x="3" y="3.5" width="1.8" height="9" rx="0.5" />
+                <path d="M12.5 3.5L6.2 8l6.3 4.5V3.5z" />
+              </svg>
+            </button>
+            <button
+              class={`lcd-btn play ${project.playing() ? "playing" : ""}`}
+              title="Play / Pause (Space)"
+              onClick={() => void project.togglePlay()}
+            >
+              <Show
+                when={project.playing()}
+                fallback={
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                    <path d="M5 3.2l8 4.8-8 4.8V3.2z" />
+                  </svg>
+                }
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                  <rect x="4" y="3.2" width="2.8" height="9.6" rx="0.6" />
+                  <rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.6" />
+                </svg>
+              </Show>
+            </button>
+            <button
+              class={`lcd-btn rec ${project.recording() ? "recording" : ""}`}
+              title="Record / Stop (R)"
+              onClick={() => void project.toggleRecord()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <circle cx="8" cy="8" r="4" />
+              </svg>
+            </button>
+            <button
+              class={`lcd-btn loop ${project.loopEnabled() ? "active" : ""}`}
+              title="Toggle Loop (L)"
+              onClick={() => project.toggleLoop()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path
+                  d="M11.5 3.5L13.5 5.5 11.5 7.5M4.5 12.5L2.5 10.5 4.5 8.5M13 5.5H5a2.5 2.5 0 0 0-2.5 2.5M3 10.5h8a2.5 2.5 0 0 0 2.5-2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button
+              class={`lcd-btn click ${project.metronome() ? "active" : ""}`}
+              title="Toggle Metronome (C)"
+              onClick={() => project.toggleMetronome()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M4.5 13.5L7 2.5h2l2.5 11h-7zM8 10.5l3-4.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="time-readout" ref={timeReadoutEl}>
+            00:00.00 | 1.1
+          </div>
+
+          <div class="bpm-box">
+            <input
+              id="bpm-input"
+              class="bpm-input"
+              type="number"
+              min="20"
+              max="300"
+              step="1"
+              value={project.bpm()}
+              onInput={(e) => {
+                const val = Number.parseFloat(e.currentTarget.value);
+                if (Number.isFinite(val)) project.setBpm(val);
+              }}
+            />
+            <label for="bpm-input">BPM</label>
+          </div>
         </div>
 
-        <div class="btn-group">
+        {/* Right Zone: Console Toggle & Master Mini-Strip */}
+        <div class="transport-right">
           <button
-            class="btn"
-            disabled={!project.history.canUndo()}
-            title={project.history.undoLabel() ? `Undo ${project.history.undoLabel()} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
-            onClick={() => project.undo()}
+            class={`btn mixer-toggle-btn ${mixerOpen() ? "active" : ""}`}
+            title="Toggle Studio Console Mixer (X)"
+            onClick={() => setMixerOpen((v) => !v)}
           >
-            ↶
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M3.5 3v10M8 3v10M12.5 3v10" stroke-linecap="round" />
+              <rect x="2" y="5" width="3" height="2" rx="0.5" fill="currentColor" />
+              <rect x="6.5" y="9" width="3" height="2" rx="0.5" fill="currentColor" />
+              <rect x="11" y="4" width="3" height="2" rx="0.5" fill="currentColor" />
+            </svg>
+            <span>Mixer</span>
           </button>
-          <button
-            class="btn"
-            disabled={!project.history.canRedo()}
-            title={project.history.redoLabel() ? `Redo ${project.history.redoLabel()} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
-            onClick={() => project.redo()}
-          >
-            ↷
-          </button>
-        </div>
 
-        <div class="time-readout" ref={timeReadoutEl}>
-          00:00.00 | 1.1
-        </div>
-
-        <div class="bpm-box">
-          <label for="bpm-input">BPM</label>
-          <input
-            id="bpm-input"
-            class="bpm-input"
-            type="number"
-            min="20"
-            max="300"
-            step="1"
-            value={project.bpm()}
-            onInput={(e) => {
-              const val = Number.parseFloat(e.currentTarget.value);
-              if (Number.isFinite(val)) project.setBpm(val);
-            }}
-          />
-        </div>
-
-        <div class="btn-group">
-          <button class="btn primary" onClick={() => void project.loadDemoBeat()}>
-            Demo Beat
-          </button>
-          <button class="btn" onClick={() => fileInputEl?.click()}>
-            Import Audio
-          </button>
-          <input
-            ref={fileInputEl}
-            type="file"
-            accept="audio/*"
-            multiple
-            style={{ display: "none" }}
-            onChange={(e) => {
-              if (e.currentTarget.files && e.currentTarget.files.length > 0) {
-                void project.importFiles(e.currentTarget.files);
-                e.currentTarget.value = "";
-              }
-            }}
-          />
-        </div>
-
-        <div class="spacer" />
-
-        <div class="master-strip">
-          <button
-            class={`mini-btn fx-btn ${project.hasActiveFx(project.masterFxChain(), project.masterEq, project.masterComp, project.masterAir, project.masterTune) ? "fx-has-active" : ""} ${
-              project.isFxOpen(MASTER_TRACK_ID) ? "fx-open" : ""
-            }`}
-            title="Master Bus FX (Auto-Tune · Pro-EQ · CLA-2A · Fresh Air)"
-            onClick={() => project.toggleFx(MASTER_TRACK_ID)}
-          >
-            FX
-          </button>
-          <span class="master-label">MASTER</span>
-          <input
-            class="slider-md"
-            type="range"
-            min="-60"
-            max="6"
-            step="0.5"
-            value={project.masterGainDb()}
-            onInput={(e) => project.setMasterGainDb(Number.parseFloat(e.currentTarget.value))}
-            onDblClick={() => project.setMasterGainDb(0)}
-          />
-          <span class="control-val">{formatDb(project.masterGainDb())}</span>
-          <div class="meter-stack">
-            <div class="meter-track">
-              <div class="meter-fill" ref={masterMeterL} />
+          <div class="master-mini">
+            <button
+              class={`mini-btn fx-btn ${
+                project.hasActiveFx(
+                  project.masterFxChain(),
+                  project.masterEq,
+                  project.masterComp,
+                  project.masterAir,
+                  project.masterTune,
+                )
+                  ? "fx-has-active"
+                  : ""
+              } ${project.isFxOpen(MASTER_TRACK_ID) ? "fx-open" : ""}`}
+              title="Master Bus FX (Auto-Tune · Pro-EQ · CLA-2A · Fresh Air)"
+              onClick={() => project.toggleFx(MASTER_TRACK_ID)}
+            >
+              FX
+            </button>
+            <span class="master-label">MASTER</span>
+            <div class="meter-stack">
+              <div class="meter-track">
+                <div class="meter-fill" ref={masterMiniMeterL} />
+              </div>
+              <div class="meter-track">
+                <div class="meter-fill" ref={masterMiniMeterR} />
+              </div>
             </div>
-            <div class="meter-track">
-              <div class="meter-fill" ref={masterMeterR} />
-            </div>
+            <span
+              class="control-val"
+              title="Master Gain (double-click to reset)"
+              onDblClick={() => project.setMasterGainDb(0)}
+            >
+              {formatDb(project.masterGainDb())}
+            </span>
           </div>
         </div>
       </header>
@@ -583,7 +821,7 @@ export default function App() {
             <div class="mic-gain-box" title="Input Gain Trim (double-click to reset)">
               <span class="mic-label">IN GAIN</span>
               <input
-                class="slider-sm"
+                class="studio-range slider-sm"
                 type="range"
                 min="-24"
                 max="24"
@@ -674,107 +912,95 @@ export default function App() {
       </Show>
 
       <div class="workspace">
+        {/* Slim 220px Track Headers (72px each) */}
         <aside class="track-sidebar">
           <div class="sidebar-ruler-spacer">
             <span>TRACKS ({project.tracks.length})</span>
-            <span>VOL / PAN</span>
+            <span>ARM · M · S</span>
           </div>
           <For each={project.tracks}>
-            {(track) => (
-              <div class={`track-header ${track.armed ? "armed" : ""}`}>
-                <div class="track-color-bar" style={{ background: track.color }} />
-                <div class="track-top-row">
-                  <input
-                    class="track-name-input"
-                    value={track.name}
-                    onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
-                  />
-                  <button
-                    class={`mini-btn rec-arm-btn ${track.armed ? "rec-arm-on" : ""}`}
-                    title={track.armed ? "Disarm Track" : "Arm Track for Mic Recording"}
-                    onClick={() => void project.toggleTrackArm(track.id)}
-                  >
-                    R
-                  </button>
-                  <button
-                    class={`mini-btn fx-btn ${project.hasActiveFx(track.fxChain, track.eq, track.comp, track.air, track.tune) ? "fx-has-active" : ""} ${
-                      project.isFxOpen(track.id) ? "fx-open" : ""
-                    }`}
-                    title="Track FX (Auto-Tune · Pro-EQ · CLA-2A · Fresh Air)"
-                    onClick={() => project.toggleFx(track.id)}
-                  >
-                    FX
-                  </button>
-                  <button
-                    class={`mini-btn ${track.muted ? "mute-on" : ""}`}
-                    title="Mute"
-                    onClick={() => project.toggleTrackMute(track.id)}
-                  >
-                    M
-                  </button>
-                  <button
-                    class={`mini-btn ${track.solo ? "solo-on" : ""}`}
-                    title="Solo"
-                    onClick={() => project.toggleTrackSolo(track.id)}
-                  >
-                    S
-                  </button>
-                  <button class="mini-btn" title="Remove Track" onClick={() => project.removeTrack(track.id)}>
-                    x
-                  </button>
-                </div>
-
-                <div class="track-controls-row">
-                  <div class="control-pair">
+            {(track) => {
+              const fxCount = () => track.fxChain.length;
+              const fxActive = () =>
+                project.hasActiveFx(track.fxChain, track.eq, track.comp, track.air, track.tune);
+              return (
+                <div class={`track-header ${track.armed ? "armed" : ""}`}>
+                  <div class="track-color-bar" style={{ background: track.color }} />
+                  <div class="track-top-row">
                     <input
-                      class="slider-sm"
-                      type="range"
-                      min="-60"
-                      max="6"
-                      step="0.5"
-                      value={track.gainDb}
-                      onInput={(e) => project.setTrackGainDb(track.id, Number.parseFloat(e.currentTarget.value))}
-                      onDblClick={() => project.setTrackGainDb(track.id, 0)}
+                      class="track-name-input"
+                      value={track.name}
+                      onInput={(e) => project.renameTrack(track.id, e.currentTarget.value)}
                     />
-                    <span class="control-val">{formatDb(track.gainDb)}</span>
+                    <button
+                      class={`mini-btn fx-btn ${fxActive() ? "fx-has-active" : ""} ${
+                        project.isFxOpen(track.id) ? "fx-open" : ""
+                      }`}
+                      title="Track FX (Auto-Tune · Pro-EQ · CLA-2A · Fresh Air)"
+                      onClick={() => project.toggleFx(track.id)}
+                    >
+                      {fxCount() > 0 ? `FX ${fxCount()}` : "FX"}
+                    </button>
+                    <button
+                      class="mini-btn track-del-btn"
+                      title="Remove Track"
+                      onClick={() => project.removeTrack(track.id)}
+                    >
+                      ×
+                    </button>
                   </div>
-                  <div class="control-pair">
-                    <input
-                      class="slider-sm"
-                      type="range"
-                      min="-1"
-                      max="1"
-                      step="0.02"
-                      value={track.pan}
-                      onInput={(e) => project.setTrackPan(track.id, Number.parseFloat(e.currentTarget.value))}
-                      onDblClick={() => project.setTrackPan(track.id, 0)}
-                    />
-                    <span class="control-val">{formatPan(track.pan)}</span>
-                  </div>
-                </div>
 
-                <div class="meter-stack" style={{ width: "100%" }}>
-                  <div class="meter-track">
-                    <div
-                      class="meter-fill"
-                      ref={(el) => {
-                        trackMeterL.set(track.id, el);
-                        onCleanup(() => trackMeterL.delete(track.id));
-                      }}
-                    />
-                  </div>
-                  <div class="meter-track">
-                    <div
-                      class="meter-fill"
-                      ref={(el) => {
-                        trackMeterR.set(track.id, el);
-                        onCleanup(() => trackMeterR.delete(track.id));
-                      }}
-                    />
+                  <div class="track-bottom-row">
+                    <div class="track-rms-btns">
+                      <button
+                        class={`mini-btn rec-arm-btn ${track.armed ? "rec-arm-on" : ""}`}
+                        title={track.armed ? "Disarm Track" : "Arm Track for Mic Recording"}
+                        onClick={() => void project.toggleTrackArm(track.id)}
+                      >
+                        R
+                      </button>
+                      <button
+                        class={`mini-btn ${track.muted ? "mute-on" : ""}`}
+                        title="Mute"
+                        onClick={() => project.toggleTrackMute(track.id)}
+                      >
+                        M
+                      </button>
+                      <button
+                        class={`mini-btn ${track.solo ? "solo-on" : ""}`}
+                        title="Solo"
+                        onClick={() => project.toggleTrackSolo(track.id)}
+                      >
+                        S
+                      </button>
+                    </div>
+
+                    <div class="meter-stack track-micro-meter">
+                      <div class="meter-track">
+                        <div
+                          class="meter-fill"
+                          ref={(el) => {
+                            trackHeaderMeterL.set(track.id, el);
+                            onCleanup(() => trackHeaderMeterL.delete(track.id));
+                          }}
+                        />
+                      </div>
+                      <div class="meter-track">
+                        <div
+                          class="meter-fill"
+                          ref={(el) => {
+                            trackHeaderMeterR.set(track.id, el);
+                            onCleanup(() => trackHeaderMeterR.delete(track.id));
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <span class="control-val track-db-val">{formatDb(track.gainDb)}</span>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            }}
           </For>
           <div class="add-track-row">
             <button class="btn add-track-btn" onClick={() => project.addTrack()}>
@@ -792,14 +1018,23 @@ export default function App() {
           onDragLeave={() => setDraggingFiles(false)}
           onDrop={handleDrop}
         >
+          {/* 2-Tier Ruler (30px): Loop Bracket Lane + Bar Ticks + Playhead Cap */}
           <div class="timeline-ruler" onMouseDown={handleRulerMouseDown}>
-            <For each={rulerTicks()}>
-              {(tick) => (
-                <div class="ruler-tick" style={{ left: `${tick.leftPx}px` }}>
-                  {tick.bar}
-                </div>
-              )}
-            </For>
+            <div class="ruler-loop-lane">
+              <Show when={rulerLoopStyle()}>
+                {(style) => <div class="ruler-loop-bar" style={style()} />}
+              </Show>
+            </div>
+            <div class="ruler-ticks-lane">
+              <For each={rulerTicks()}>
+                {(tick) => (
+                  <div class="ruler-tick" style={{ left: `${tick.leftPx}px` }}>
+                    {tick.bar}
+                  </div>
+                )}
+              </For>
+              <div class="ruler-playhead-cap" ref={rulerPlayheadEl} />
+            </div>
           </div>
 
           <div class="timeline-canvas-wrap">
@@ -815,18 +1050,54 @@ export default function App() {
               onContextMenu={handleCanvasContextMenu}
               onWheel={handleTimelineWheel}
             />
+            <div class="timeline-clip-labels" aria-hidden="true">
+              <For each={visibleClipLabels()}>
+                {(lbl) => (
+                  <div
+                    class="clip-label"
+                    style={{
+                      left: `${lbl.leftPx}px`,
+                      top: `${lbl.topPx}px`,
+                      "max-width": `${lbl.maxWidthPx}px`,
+                    }}
+                  >
+                    {lbl.name}
+                  </div>
+                )}
+              </For>
+            </div>
             <Show when={(!hasAnyClips() && !project.recording()) || draggingFiles()}>
               <div class={`drop-overlay ${draggingFiles() ? "dragging" : ""}`}>
                 <div class="drop-hint">
                   <strong>{draggingFiles() ? "Drop audio file to import" : "Drop WAV / MP3 / FLAC / OGG here"}</strong>
                   <br />
-                  <span>or click Demo Beat in the toolbar to test playback &amp; waveforms immediately</span>
+                  <span>or click Demo in the toolbar to test playback &amp; waveforms immediately</span>
                 </div>
               </div>
             </Show>
           </div>
         </section>
       </div>
+
+      <Show when={mixerOpen()}>
+        <MixerConsole
+          project={project}
+          onRegisterTrackMeters={(trackId, refs) => {
+            if (refs) consoleTrackMeters.set(trackId, refs);
+            else consoleTrackMeters.delete(trackId);
+          }}
+          onRegisterMasterMeters={(refs) => {
+            consoleMasterMeters = refs;
+          }}
+          onResetMasterClip={() => {
+            masterClipLatched = false;
+            if (consoleMasterMeters) {
+              consoleMasterMeters.clipBadge.textContent = "SAFE";
+              consoleMasterMeters.clipBadge.classList.remove("clipped");
+            }
+          }}
+        />
+      </Show>
 
       <For each={project.openFxTargets()}>
         {(targetId, index) => (
@@ -865,14 +1136,31 @@ export default function App() {
       </Show>
 
       <footer class="status-bar">
-        <span class="badge ok">{rendererBackend()}</span>
-        <span class={`badge ${window.crossOriginIsolated ? "ok" : ""}`}>
-          SAB: {window.crossOriginIsolated ? "isolated" : "unavailable"}
+        <span class="engine-health">
+          <span class="health-dot" />
+          {rendererBackend()} · {Math.round(project.audio.sampleRate / 1000)} kHz
         </span>
-        <span class="badge">{Math.round(project.audio.sampleRate / 1000)} kHz</span>
-        <span>{project.statusText()}</span>
+        <Show when={!window.crossOriginIsolated}>
+          <span class="badge warn">SAB: unavailable</span>
+        </Show>
+        <span class="status-msg">{project.statusText()}</span>
         <div class="spacer" />
-        <span>Space: Play · R: Rec · Enter: RTZ · Ctrl+Z: Undo · Del: Delete · L: Loop · C: Click · Ctrl+Scroll: Zoom</span>
+        <span class="shortcut-hint">Space: Play · R: Rec · X: Mixer · Ctrl+Z: Undo · Del: Delete · Ctrl+Scroll: Zoom</span>
+        <div class="zoom-bar" title="Timeline Horizontal Zoom">
+          <span class="zoom-label">Zoom</span>
+          <input
+            class="studio-range zoom-range"
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={zoomSliderVal()}
+            onInput={(e) => setZoomFromNorm(Number.parseFloat(e.currentTarget.value))}
+          />
+          <button class="fit-btn" onClick={fitTimelineToProject} title="Fit Project to Timeline">
+            Fit
+          </button>
+        </div>
       </footer>
     </div>
   );

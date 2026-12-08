@@ -2,7 +2,7 @@ import { selectPeakLevel, type PeakPyramid } from "../audio/peaks";
 import type { TrackState } from "../state/project";
 import { getSharedGpuDevice } from "./gpu";
 
-export const TRACK_HEIGHT_PX = 96;
+export const TRACK_HEIGHT_PX = 72;
 
 export interface LiveRecordingPreview {
   readonly trackId: number;
@@ -73,7 +73,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-const MAX_QUADS = 65_536;
+const MAX_QUADS = 131_072;
 const FLOATS_PER_QUAD = 8;
 
 function hexToRgba(hex: string, alpha: number): [number, number, number, number] {
@@ -193,6 +193,7 @@ export class TimelineRenderer {
     offsetSample: number,
     lengthSamples: number,
     data: Float32Array,
+    rms: Float32Array | undefined,
     blockSize: number,
     bucketCount: number,
     view: TimelineView,
@@ -202,8 +203,8 @@ export class TimelineRenderer {
     a: number,
   ): void {
     if (bucketCount <= 0) return;
-    const waveTop = clipY + 8;
-    const waveH = clipH - 12;
+    const waveTop = clipY + 17;
+    const waveH = Math.max(8, clipH - 20);
     const midY = waveTop + waveH * 0.5;
     const halfH = waveH * 0.46;
 
@@ -219,6 +220,7 @@ export class TimelineRenderer {
       const b1 = Math.max(b0 + 1, Math.ceil((assetSample + view.samplesPerPixel) / blockSize));
       let minV = 0;
       let maxV = 0;
+      let maxRms = 0;
       const clampedB0 = Math.max(0, Math.min(bucketCount - 1, b0));
       const clampedB1 = Math.max(clampedB0 + 1, Math.min(bucketCount, b1));
       for (let idx = clampedB0; idx < clampedB1; idx++) {
@@ -226,11 +228,19 @@ export class TimelineRenderer {
         const hi = data[idx * 2 + 1] ?? 0;
         if (lo < minV) minV = lo;
         if (hi > maxV) maxV = hi;
+        if (rms) {
+          const rv = rms[idx] ?? 0;
+          if (rv > maxRms) maxRms = rv;
+        }
       }
-      const topY = midY - maxV * halfH;
-      const botY = midY - minV * halfH;
-      const barH = Math.max(1.2, botY - topY);
-      this.pushQuad(px, topY, 1, barH, r, g, b, a);
+      const peakTopY = midY - maxV * halfH;
+      const peakBotY = midY - minV * halfH;
+      const peakH = Math.max(1.2, peakBotY - peakTopY);
+      this.pushQuad(px, peakTopY, 1, peakH, r, g, b, a * 0.42);
+
+      const rmsAmp = rms ? maxRms : Math.max(Math.abs(minV), Math.abs(maxV)) * 0.56;
+      const rmsHalfPx = Math.max(0.6, rmsAmp * halfH);
+      this.pushQuad(px, midY - rmsHalfPx, 1, rmsHalfPx * 2, r, g, b, a * 0.96);
     }
   }
 
@@ -254,13 +264,17 @@ export class TimelineRenderer {
 
     this.quadCount = 0;
 
-    // 1. Track lane alternating backgrounds + dividers
+    // 1. Track lane alternating Warm Obsidian backgrounds + armed tint + dividers
     for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i]!;
       const y = i * TRACK_HEIGHT_PX;
       if (y > cssH) break;
-      const shade = i % 2 === 0 ? 0.075 : 0.09;
-      this.pushQuad(0, y, cssW, TRACK_HEIGHT_PX, shade, shade + 0.008, shade + 0.018, 1.0);
-      this.pushQuad(0, y + TRACK_HEIGHT_PX - 1, cssW, 1, 0.16, 0.19, 0.24, 1.0);
+      const shade = i % 2 === 0 ? 0.048 : 0.06;
+      this.pushQuad(0, y, cssW, TRACK_HEIGHT_PX, shade, shade, shade + 0.008, 1.0);
+      if (track.armed) {
+        this.pushQuad(0, y, cssW, TRACK_HEIGHT_PX, 0.93, 0.27, 0.27, 0.045);
+      }
+      this.pushQuad(0, y + TRACK_HEIGHT_PX - 1, cssW, 1, 1.0, 1.0, 1.0, 0.06);
     }
 
     // 2. Beat & bar grid lines
@@ -277,25 +291,25 @@ export class TimelineRenderer {
       if (x < -1 || x > cssW + 1) continue;
       const isBar = b % 4 === 0;
       if (isBar) {
-        this.pushQuad(x, 0, 1, cssH, 0.24, 0.28, 0.36, 0.85);
+        this.pushQuad(x, 0, 1, cssH, 1.0, 1.0, 1.0, 0.085);
       } else {
-        this.pushQuad(x, 0, 1, cssH, 0.16, 0.19, 0.25, 0.55);
+        this.pushQuad(x, 0, 1, cssH, 1.0, 1.0, 1.0, 0.03);
       }
     }
 
-    // 3. Loop region highlight
+    // 3. Loop region highlight (Warm Studio Amber)
     if (view.loopEnabled && view.loopEndSample > view.loopStartSample) {
       const lx0 = (view.loopStartSample - view.scrollSamples) / view.samplesPerPixel;
       const lx1 = (view.loopEndSample - view.scrollSamples) / view.samplesPerPixel;
       const cx0 = Math.max(0, lx0);
       const cx1 = Math.min(cssW, lx1);
       if (cx1 > cx0) {
-        this.pushQuad(cx0, 0, cx1 - cx0, cssH, 0.22, 0.74, 0.97, 0.07);
-        this.pushQuad(cx0, 0, cx1 - cx0, 3, 0.22, 0.74, 0.97, 0.85);
+        this.pushQuad(cx0, 0, cx1 - cx0, cssH, 0.96, 0.62, 0.04, 0.055);
+        this.pushQuad(cx0, 0, cx1 - cx0, 2, 0.96, 0.62, 0.04, 0.85);
       }
     }
 
-    // 4. Clips & multi-resolution waveforms
+    // 4. Clips & dual-layer Peak + RMS waveforms
     for (let tIdx = 0; tIdx < tracks.length; tIdx++) {
       const track = tracks[tIdx]!;
       const laneY = tIdx * TRACK_HEIGHT_PX;
@@ -310,33 +324,35 @@ export class TimelineRenderer {
         const visX0 = Math.max(0, x0);
         const visX1 = Math.min(cssW, x1);
         const visW = visX1 - visX0;
-        const clipY = laneY + 4;
-        const clipH = TRACK_HEIGHT_PX - 9;
+        const clipY = laneY + 3;
+        const clipH = TRACK_HEIGHT_PX - 7;
         const isSelected = view.selectedClipId === clip.id;
 
-        // Clip body + colored top accent
+        // Clip body + 15px colored header strip + 2px top accent bar
         if (isSelected) {
           this.pushQuad(
             visX0,
             clipY,
             visW,
             clipH,
-            Math.min(1, cr * 0.34 + 0.08),
-            Math.min(1, cg * 0.34 + 0.08),
-            Math.min(1, cb * 0.34 + 0.08),
+            Math.min(1, cr * 0.22 + 0.06),
+            Math.min(1, cg * 0.22 + 0.06),
+            Math.min(1, cb * 0.22 + 0.06),
             0.96,
           );
-          this.pushQuad(visX0, clipY, visW, 4, cr * 0.55 + 0.45, cg * 0.55 + 0.45, cb * 0.55 + 0.45, 1.0);
+          this.pushQuad(visX0, clipY, visW, 15, cr, cg, cb, 0.36);
+          this.pushQuad(visX0, clipY, visW, 2, cr * 0.6 + 0.4, cg * 0.6 + 0.4, cb * 0.6 + 0.4, 1.0);
         } else {
-          this.pushQuad(visX0, clipY, visW, clipH, cr * 0.22, cg * 0.22, cb * 0.22, 0.9);
-          this.pushQuad(visX0, clipY, visW, 3, cr, cg, cb, 0.95);
+          this.pushQuad(visX0, clipY, visW, clipH, cr * 0.14 + 0.04, cg * 0.14 + 0.04, cb * 0.14 + 0.048, 0.92);
+          this.pushQuad(visX0, clipY, visW, 15, cr, cg, cb, 0.22);
+          this.pushQuad(visX0, clipY, visW, 2, cr, cg, cb, 0.95);
         }
 
-        // Waveform bars (1 quad per pixel)
+        // Waveform bars (2 quads per pixel: outer peak + inner RMS core)
         const waveR = isSelected ? cr * 0.72 + 0.28 : cr;
         const waveG = isSelected ? cg * 0.72 + 0.28 : cg;
         const waveB = isSelected ? cb * 0.72 + 0.28 : cb;
-        const waveA = isSelected ? (track.muted ? 0.42 : 0.98) : track.muted ? 0.32 : 0.88;
+        const waveA = isSelected ? (track.muted ? 0.44 : 1.0) : track.muted ? 0.32 : 0.92;
         const peaks = getPeaks(clip.assetId);
         if (peaks) {
           const level = selectPeakLevel(peaks, view.samplesPerPixel);
@@ -349,6 +365,7 @@ export class TimelineRenderer {
             clip.offsetSample,
             clip.lengthSamples,
             level.data,
+            level.rms,
             level.blockSize,
             level.data.length >>> 1,
             view,
@@ -362,21 +379,21 @@ export class TimelineRenderer {
         // Clip borders drawn on top of waveform bars
         if (isSelected) {
           const bw = 2;
-          this.pushQuad(visX0, clipY, visW, bw, 0.95, 0.98, 1.0, 0.96);
-          this.pushQuad(visX0, clipY + clipH - bw, visW, bw, 0.95, 0.98, 1.0, 0.96);
+          this.pushQuad(visX0, clipY, visW, bw, 0.96, 0.62, 0.04, 0.96);
+          this.pushQuad(visX0, clipY + clipH - bw, visW, bw, 0.96, 0.62, 0.04, 0.96);
           if (x0 >= -1) {
-            this.pushQuad(Math.max(0, x0), clipY, bw, clipH, 0.95, 0.98, 1.0, 0.96);
+            this.pushQuad(Math.max(0, x0), clipY, bw, clipH, 0.96, 0.62, 0.04, 0.96);
           }
           if (x1 <= cssW + 1) {
-            this.pushQuad(Math.min(cssW, x1) - bw, clipY, bw, clipH, 0.95, 0.98, 1.0, 0.96);
+            this.pushQuad(Math.min(cssW, x1) - bw, clipY, bw, clipH, 0.96, 0.62, 0.04, 0.96);
           }
         } else {
           this.pushQuad(visX0, clipY + clipH - 1, visW, 1, cr, cg, cb, 0.35);
           if (x0 >= -1) {
-            this.pushQuad(Math.max(0, x0), clipY, 1, clipH, cr, cg, cb, 0.5);
+            this.pushQuad(Math.max(0, x0), clipY, 1, clipH, cr, cg, cb, 0.45);
           }
           if (x1 <= cssW + 1) {
-            this.pushQuad(Math.min(cssW, x1) - 1, clipY, 1, clipH, cr, cg, cb, 0.5);
+            this.pushQuad(Math.min(cssW, x1) - 1, clipY, 1, clipH, cr, cg, cb, 0.45);
           }
         }
       }
@@ -387,11 +404,12 @@ export class TimelineRenderer {
           const visX0 = Math.max(0, rx0);
           const visX1 = Math.min(cssW, rx1);
           const visW = visX1 - visX0;
-          const clipY = laneY + 4;
-          const clipH = TRACK_HEIGHT_PX - 9;
+          const clipY = laneY + 3;
+          const clipH = TRACK_HEIGHT_PX - 7;
 
-          this.pushQuad(visX0, clipY, visW, clipH, 0.36, 0.08, 0.13, 0.88);
-          this.pushQuad(visX0, clipY, visW, 3, 0.96, 0.25, 0.37, 0.98);
+          this.pushQuad(visX0, clipY, visW, clipH, 0.24, 0.07, 0.09, 0.9);
+          this.pushQuad(visX0, clipY, visW, 15, 0.94, 0.27, 0.27, 0.28);
+          this.pushQuad(visX0, clipY, visW, 2, 0.94, 0.27, 0.27, 0.98);
           this.pushWaveformBars(
             visX0,
             visX1,
@@ -401,26 +419,26 @@ export class TimelineRenderer {
             0,
             liveRec.lengthSamples,
             liveRec.peaks,
+            undefined,
             liveRec.blockSize,
             liveRec.bucketCount,
             view,
-            0.98,
+            0.96,
+            0.42,
             0.46,
-            0.55,
             0.95,
           );
-          this.pushQuad(visX0, clipY + clipH - 1, visW, 1, 0.96, 0.25, 0.37, 0.75);
-          if (rx0 >= -1) this.pushQuad(Math.max(0, rx0), clipY, 1, clipH, 0.96, 0.25, 0.37, 0.85);
-          if (rx1 <= cssW + 1) this.pushQuad(Math.min(cssW, rx1) - 1, clipY, 1, clipH, 0.96, 0.25, 0.37, 0.85);
+          this.pushQuad(visX0, clipY + clipH - 1, visW, 1, 0.94, 0.27, 0.27, 0.75);
+          if (rx0 >= -1) this.pushQuad(Math.max(0, rx0), clipY, 1, clipH, 0.94, 0.27, 0.27, 0.85);
+          if (rx1 <= cssW + 1) this.pushQuad(Math.min(cssW, rx1) - 1, clipY, 1, clipH, 0.94, 0.27, 0.27, 0.85);
         }
       }
     }
 
-    // 5. Playhead cursor
+    // 5. Playhead cursor (crimson 2px; triangle cap lives in ruler)
     const playX = (view.playheadSample - view.scrollSamples) / view.samplesPerPixel;
     if (playX >= -2 && playX <= cssW + 2) {
-      this.pushQuad(playX - 1, 0, 2, cssH, 0.98, 0.32, 0.32, 0.98);
-      this.pushQuad(playX - 5, 0, 10, 6, 0.98, 0.32, 0.32, 1.0);
+      this.pushQuad(playX - 1, 0, 2, cssH, 0.94, 0.27, 0.27, 0.96);
     }
 
     if (this.device && this.gpuCtx && this.pipeline && this.uniformBuf && this.storageBuf && this.bindGroup) {
@@ -442,7 +460,7 @@ export class TimelineRenderer {
         colorAttachments: [
           {
             view: this.gpuCtx.getCurrentTexture().createView(),
-            clearValue: { r: 0.055, g: 0.062, b: 0.078, a: 1.0 },
+            clearValue: { r: 0.039, g: 0.039, b: 0.047, a: 1.0 },
             loadOp: "clear",
             storeOp: "store",
           },
@@ -462,7 +480,7 @@ export class TimelineRenderer {
     const ctx2d = this.ctx2d;
     if (ctx2d) {
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx2d.fillStyle = "#0e1014";
+      ctx2d.fillStyle = "#0a0a0c";
       ctx2d.fillRect(0, 0, cssW, cssH);
       for (let i = 0; i < this.quadCount; i++) {
         const o = i * FLOATS_PER_QUAD;

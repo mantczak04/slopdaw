@@ -295,14 +295,14 @@ function clipEqual(a: ClipState, b: ClipState): boolean {
 }
 
 const TRACK_COLORS = [
-  "#38bdf8", // sky
-  "#f472b6", // pink
-  "#34d399", // emerald
-  "#fbbf24", // amber
+  "#60a5fa", // steel blue
+  "#e87996", // muted rose
+  "#4ade80", // sage green
+  "#f0b458", // warm sand
   "#a78bfa", // violet
-  "#fb7185", // rose
+  "#fb7185", // coral
   "#2dd4bf", // teal
-  "#f97316", // orange
+  "#fb923c", // amber orange
 ];
 
 export class ProjectController {
@@ -341,6 +341,10 @@ export class ProjectController {
 
   readonly fxZOrder: () => readonly number[];
   private readonly setFxZOrder: (v: readonly number[]) => void;
+
+  readonly fxPluginRequest: () => { targetId: number; pluginId: FxPluginId; seq: number } | null;
+  private readonly setFxPluginRequest: (v: { targetId: number; pluginId: FxPluginId; seq: number } | null) => void;
+  private nextFxReqSeq = 1;
 
   readonly selection: SelectionManager<ProjectSelection>;
   readonly history = new HistoryManager<ProjectSnapshot>();
@@ -464,6 +468,14 @@ export class ProjectController {
     const [fxZOrder, setFxZOrder] = createSignal<readonly number[]>([]);
     this.fxZOrder = fxZOrder;
     this.setFxZOrder = setFxZOrder;
+
+    const [fxPluginRequest, setFxPluginRequest] = createSignal<{
+      targetId: number;
+      pluginId: FxPluginId;
+      seq: number;
+    } | null>(null);
+    this.fxPluginRequest = fxPluginRequest;
+    this.setFxPluginRequest = setFxPluginRequest;
 
     const [bpm, setBpm] = createSignal(120);
     this.bpm = bpm;
@@ -1323,6 +1335,32 @@ export class ProjectController {
       this.focusFx(targetId);
     } else {
       this.closeFx(targetId);
+    }
+  }
+
+  openFxPlugin(targetId: number, pluginId: FxPluginId): void {
+    this.openFx(targetId);
+    this.focusFx(targetId);
+    this.setFxPluginRequest({ targetId, pluginId, seq: this.nextFxReqSeq++ });
+  }
+
+  isFxPluginEnabled(targetId: number, pluginId: FxPluginId): boolean {
+    if (pluginId === "eq") return this.getEqState(targetId)?.enabled ?? false;
+    if (pluginId === "comp") return this.getCompState(targetId)?.enabled ?? false;
+    if (pluginId === "air") return this.getAirState(targetId)?.enabled ?? false;
+    return this.getTuneState(targetId)?.enabled ?? false;
+  }
+
+  toggleFxPluginEnabled(targetId: number, pluginId: FxPluginId): void {
+    const next = !this.isFxPluginEnabled(targetId, pluginId);
+    if (pluginId === "eq") {
+      this.setEqEnabled(targetId, next);
+    } else if (pluginId === "comp") {
+      this.setCompParams(targetId, { enabled: next });
+    } else if (pluginId === "air") {
+      this.setAirParams(targetId, { enabled: next });
+    } else {
+      this.setTuneParams(targetId, { enabled: next });
     }
   }
 

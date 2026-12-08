@@ -1,4 +1,4 @@
-import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { AIR_PRESETS } from "../audio/airPresets";
 import { COMP_PRESETS } from "../audio/compPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
@@ -61,6 +61,13 @@ export function FxPanel(props: FxPanelProps) {
   const [addMenuOpen, setAddMenuOpen] = createSignal(false);
   const [rangeDb, setRangeDb] = createSignal<number>(12);
   const [analyzerMode, setAnalyzerMode] = createSignal<AnalyzerMode>("both");
+
+  createEffect(() => {
+    const req = props.project.fxPluginRequest();
+    if (req && req.targetId === props.targetId) {
+      setActivePlugin(req.pluginId);
+    }
+  });
 
   let cleanupWindowAction: (() => void) | null = null;
 
@@ -183,25 +190,11 @@ export function FxPanel(props: FxPanelProps) {
     cleanupWindowAction = onUp;
   };
 
-  const isPluginEnabled = (pluginId: FxPluginId): boolean => {
-    const meta = targetMeta();
-    if (pluginId === "eq") return meta.eq.enabled;
-    if (pluginId === "comp") return meta.comp.enabled;
-    if (pluginId === "air") return meta.air.enabled;
-    return meta.tune.enabled;
-  };
+  const isPluginEnabled = (pluginId: FxPluginId): boolean =>
+    props.project.isFxPluginEnabled(props.targetId, pluginId);
 
   const togglePluginEnabled = (pluginId: FxPluginId) => {
-    const next = !isPluginEnabled(pluginId);
-    if (pluginId === "eq") {
-      props.project.setEqEnabled(props.targetId, next);
-    } else if (pluginId === "comp") {
-      props.project.setCompParams(props.targetId, { enabled: next });
-    } else if (pluginId === "air") {
-      props.project.setAirParams(props.targetId, { enabled: next });
-    } else {
-      props.project.setTuneParams(props.targetId, { enabled: next });
-    }
+    props.project.toggleFxPluginEnabled(props.targetId, pluginId);
   };
 
   return (

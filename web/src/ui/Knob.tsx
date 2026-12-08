@@ -11,6 +11,7 @@ export interface KnobProps {
   logarithmic?: boolean;
   bipolar?: boolean;
   disabled?: boolean;
+  compact?: boolean;
   onChange: (val: number) => void;
 }
 
@@ -101,34 +102,34 @@ export function Knob(props: KnobProps) {
 
   return (
     <div
-      class={`knob-wrap ${props.disabled ? "disabled" : ""}`}
+      class={`knob-wrap ${props.compact ? "compact" : ""} ${props.disabled ? "disabled" : ""}`}
       onMouseDown={handleMouseDown}
       onDblClick={() => !props.disabled && props.onChange(props.defaultValue)}
       onWheel={handleWheel}
       title={`${props.label}: drag up/down (Shift: fine, dbl-click: reset)`}
     >
-      <svg class="knob-svg" viewBox="0 0 40 40" width="36" height="36">
-        <path d={trackPath} fill="none" stroke="#252c3b" stroke-width="3" stroke-linecap="round" />
+      <svg class="knob-svg" viewBox="0 0 40 40" width={props.compact ? "24" : "36"} height={props.compact ? "24" : "36"}>
+        <path d={trackPath} fill="none" stroke="#27272a" stroke-width="3" stroke-linecap="round" />
         <path
           d={activePath()}
           fill="none"
-          stroke={props.disabled ? "#3b4254" : props.color}
+          stroke={props.disabled ? "#3f3f46" : props.color}
           stroke-width="3"
           stroke-linecap="round"
         />
-        <circle cx={CX} cy={CY} r="10.5" fill="#171b24" stroke="#2d3547" stroke-width="1.2" />
+        <circle cx={CX} cy={CY} r="10.5" fill="#18181d" stroke="#3f3f46" stroke-width="1.2" />
         <line
           x1={CX}
           y1={CY}
           x2={pointerPos()[0]}
           y2={pointerPos()[1]}
-          stroke={props.disabled ? "#4b5563" : "#e2e8f0"}
+          stroke={props.disabled ? "#52525b" : "#f4f4f5"}
           stroke-width="1.8"
           stroke-linecap="round"
         />
       </svg>
       <div class="knob-text">
-        <span class="knob-label">{props.label}</span>
+        {!props.compact && <span class="knob-label">{props.label}</span>}
         <span class="knob-val">{props.valueText}</span>
       </div>
     </div>
