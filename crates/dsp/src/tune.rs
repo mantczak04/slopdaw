@@ -42,7 +42,7 @@ const VOICED_HOLD: f32 = 0.35;
 /// takes sit far below full scale) and a fraction of the recent peak level, which decays at
 /// `LEVEL_DECAY_DB_S`, so a dying vowel tail is not tracked into the consonant that follows.
 const SILENCE_RMS: f32 = 0.0005;
-const SILENCE_REL: f32 = 0.025;
+const SILENCE_REL: f32 = 0.01;
 const LEVEL_DECAY_DB_S: f32 = 20.0;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
@@ -553,7 +553,9 @@ impl AutoTune {
         let hop_s = hop_len as f32 / sr;
         let (min_hz, max_hz) = self.input_type.freq_bounds();
 
-        let tau_min = ((fs_det / max_hz).floor() as usize).max(16);
+        // Search the same 15% past the range top that the final range check accepts, or a note
+        // at the edge has its dip cut off and reads as a multiple.
+        let tau_min = ((fs_det / (max_hz * 1.15)).floor() as usize).max(16);
         let tau_max = ((fs_det / min_hz).ceil() as usize).min(MAX_TAU_DET);
         let win_len = tau_max.clamp(256, MAX_TAU_DET);
         let a_start = DET_BUF_LEN - win_len;
