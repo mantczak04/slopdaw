@@ -14,7 +14,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - `src/eq.rs` — 8-band zero-alloc Cytomic TPT SVF `ParametricEq` (12/24 dB/oct cuts, Bell, Shelves, Notch, BandPass).
 - `src/fft.rs` — zero-alloc 2048-pt radix-2 FFT Pre/Post `SpectrumAnalyzer` (`128` log bins, `20 Hz..20 kHz`).
 - `src/simd.rs` — WASM SIMD128 + scalar kernels (`mix_add_gain`, `apply_gain_ramp`, `peak_and_sum_sq`).
-- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, Classic dual-tap resampler & Formant TD-PSOLA).
+- `src/tune.rs` — zero-alloc Antares Auto-Tune Pro-style `AutoTune` (`TuneInputType`, decimated YIN detector, one pitch-synchronous grain shifter: Formant reads grains at the Throat rate, Classic at the pitch ratio). Design and measurements: `docs/decisions/0002-autotune-grain-engine.md`.
 - `src/engine.rs` — `Engine`, `Track`, `Clip`, `AudioAsset`, `FxKind`, `MASTER_TARGET_ID`, `MONITOR_TRACK_NONE`, `process_block_with_input`.
 
 ## Commands
@@ -25,4 +25,9 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - Zero heap allocations inside `Engine::process_block()` (enforced by `CountingAlloc` test).
 - De-zipper track & master gains per block to prevent clicks.
 - Flush denormals via `flush_denormal` to prevent CPU spikes.
+- `AutoTune` output pitch is `detected + correction`, both per-sample continuous; never drive grain spacing from per-hop values or whole-sample marks (audible stepping).
 - Every SIMD128 kernel keeps a scalar reference and differential check across edge lengths (`0, 1, 3, 4, 7, 128, 131`).
+
+## Pitfalls
+- `AutoTune` adds one to two pitch periods of latency (about 7-8 ms at A3) that the engine does not compensate.
+- A grain's window centre must not depend on the pitch ratio, or pitch changes shift the output pulses.

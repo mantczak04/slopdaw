@@ -692,7 +692,7 @@ mod tests {
         };
 
         // 1. Detuned 430 Hz complex (~40c flat of A4 = 440 Hz) shifts output energy to 440 Hz
-        //    in both Classic Mode (dual-tap resampler) and Formant-Preserving TD-PSOLA mode.
+        //    in both Classic (resampled grains) and Formant-preserving mode.
         for classic_mode in [true, false] {
             let mut tune = AutoTune::new(sr);
             tune.set_params(
@@ -819,28 +819,12 @@ mod tests {
         }
     }
 
-    /// Formant mode at Retune Speed 0 must hold the scale note through input vibrato with no
+    /// At Retune Speed 0 both modes must hold the scale note through input vibrato with no
     /// grain-rate pitch jitter: the output then repeats exactly every 11 periods of A4 (1200
     /// samples at 48 kHz), which a comb filter at that lag measures directly.
     #[test]
     fn autotune_hard_tune_output_is_periodic_under_vibrato() {
         let sr = 48_000.0_f32;
-        let mut tune = AutoTune::new(sr);
-        tune.set_params(
-            true,
-            TuneInputType::AltoTenor,
-            false,
-            true,
-            0x0FFF,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            440.0,
-            100.0,
-            1.0,
-        );
         let total = 36_000usize;
         let mut input = Vec::with_capacity(total);
         let mut phase = 0.0_f32;
@@ -854,15 +838,6 @@ mod tests {
                     + 0.05 * (4.0 * phase).sin(),
             );
         }
-        let mut out = input.clone();
-        let mut right = input.clone();
-        for (bl, br) in out
-            .chunks_mut(MAX_BLOCK_SIZE)
-            .zip(right.chunks_mut(MAX_BLOCK_SIZE))
-        {
-            tune.process_block(bl, br, sr);
-        }
-
         let comb_residual = |buf: &[f32]| -> f32 {
             let mut diff = 0.0_f32;
             let mut energy = 0.0_f32;
@@ -874,15 +849,42 @@ mod tests {
             diff / energy
         };
         let res_in = comb_residual(&input);
-        let res_out = comb_residual(&out);
         assert!(
             res_in > 0.2,
             "vibrato input should not be periodic: {res_in}"
         );
-        assert!(
-            res_out < 0.002,
-            "hard-tuned output is not periodic at A4: {res_out}"
-        );
+
+        for classic_mode in [false, true] {
+            let mut tune = AutoTune::new(sr);
+            tune.set_params(
+                true,
+                TuneInputType::AltoTenor,
+                classic_mode,
+                !classic_mode,
+                0x0FFF,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                440.0,
+                100.0,
+                1.0,
+            );
+            let mut out = input.clone();
+            let mut right = input.clone();
+            for (bl, br) in out
+                .chunks_mut(MAX_BLOCK_SIZE)
+                .zip(right.chunks_mut(MAX_BLOCK_SIZE))
+            {
+                tune.process_block(bl, br, sr);
+            }
+            let res_out = comb_residual(&out);
+            assert!(
+                res_out < 0.002,
+                "classic={classic_mode}: hard-tuned output is not periodic at A4: {res_out}"
+            );
+        }
     }
 
     #[test]

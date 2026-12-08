@@ -117,6 +117,9 @@ struct PsolaGrain {
     phase: f32,
     half_width: f32,
     read_delay: f32,
+    /// Input samples read per output sample (1 = formants untouched).
+    rate: f32,
+    gain: f32,
 }
 
 #[inline(always)]
@@ -161,8 +164,12 @@ fn nearest_scale_midi(midi: f32, mask: u16) -> f32 {
     best_note
 }
 
-/// Real-time vocal pitch detector & dual-mode pitch shifter (Antares Auto-Tune Pro style).
-/// Zero heap allocations after `new()`.
+/// Real-time vocal pitch detector & pitch-synchronous grain shifter (Antares Auto-Tune Pro
+/// style). Zero heap allocations after `new()`.
+///
+/// One grain engine serves both modes: Formant mode reads grains at the Throat rate so the
+/// spectral envelope stays put, Classic mode reads them at the pitch ratio so formants move with
+/// the pitch like a resampler.
 ///
 /// Detection runs once per hop; everything that reaches the shifters is continuous: the detected
 /// pitch is ramped per sample, the correction follows it with the Retune Speed time constant and
@@ -230,20 +237,11 @@ pub struct AutoTune {
     mono_buf: [f32; DELAY_LEN],
     write_pos: usize,
 
-    // Mode 1: Pitch-synchronous dual-tap resampler
-    res_delay: [f32; 2],
-    res_active: usize,
-    res_xf_pos: f32,
-    res_xf_len: f32,
-    res_xf_active: bool,
-
-    // Mode 2: Formant-preserving TD-PSOLA
+    // Pitch-synchronous overlap-add shifter
     grains: [PsolaGrain; MAX_GRAINS],
     syn_phase: f32,
     ana_delay: f32,
-    psola_live: bool,
 
-    formant_blend: f32,
     mix_smooth: f32,
     tail_samples: u32,
 }
@@ -309,16 +307,9 @@ impl AutoTune {
             buf_r: [0.0; DELAY_LEN],
             mono_buf: [0.0; DELAY_LEN],
             write_pos: 0,
-            res_delay: [192.0, 192.0],
-            res_active: 0,
-            res_xf_pos: 0.0,
-            res_xf_len: 128.0,
-            res_xf_active: false,
             grains: [PsolaGrain::default(); MAX_GRAINS],
             syn_phase: 0.0,
             ana_delay: 0.0,
-            psola_live: false,
-            formant_blend: 1.0,
             mix_smooth: 1.0,
             tail_samples: 0,
         }
@@ -383,16 +374,9 @@ impl AutoTune {
         self.buf_r.fill(0.0);
         self.mono_buf.fill(0.0);
         self.write_pos = 0;
-        self.res_delay = [192.0, 192.0];
-        self.res_active = 0;
-        self.res_xf_pos = 0.0;
-        self.res_xf_len = 128.0;
-        self.res_xf_active = false;
         self.grains = [PsolaGrain::default(); MAX_GRAINS];
         self.syn_phase = 0.0;
         self.ana_delay = 0.0;
-        self.psola_live = false;
-        self.formant_blend = 1.0;
         self.mix_smooth = 1.0;
         self.tail_samples = 0;
     }
@@ -718,73 +702,6 @@ impl AutoTune {
         }
     }
 
-    #[inline(always)]
-    fn step_resampler(&mut self, sr: f32, period: f32, ratio: f32) -> (f32, f32) {
-        let t0 = if self.voiced_valid {
-            period
-        } else {
-            0.014 * sr
-        };
-        let mult = (160.0 / t0.max(16.0)).ceil().max(1.0);
-        let jump = (mult * t0).clamp(140.0, 1200.0);
-        let xf_len = (0.45 * jump).clamp(32.0, 420.0);
-
-        let min_safe = 6.0;
-        let max_safe = (DELAY_LEN - 16) as f32;
-        let trigger_low = 10.0 + (ratio - 1.0).max(0.0) * (xf_len + 8.0);
-        let trigger_high = trigger_low + jump + 160.0;
-
-        let act = self.res_active;
-        let other = 1 - act;
-        let delta = 1.0 - ratio;
-
-        if !self.res_xf_active {
-            let d_act = self.res_delay[act];
-            if delta < -1e-6 && d_act <= trigger_low {
-                self.res_delay[other] = (d_act + jump).clamp(min_safe, max_safe);
-                self.res_xf_pos = 0.0;
-                self.res_xf_len = xf_len;
-                self.res_xf_active = true;
-            } else if delta > 1e-6 && d_act >= trigger_high {
-                self.res_delay[other] = (d_act - jump).clamp(min_safe, max_safe);
-                self.res_xf_pos = 0.0;
-                self.res_xf_len = xf_len;
-                self.res_xf_active = true;
-            }
-        }
-
-        let (wet_l, wet_r) = if self.res_xf_active {
-            let u = (self.res_xf_pos / self.res_xf_len.max(1.0)).clamp(0.0, 1.0);
-            let w_b = 0.5 - 0.5 * (PI * u).cos();
-            let w_a = 1.0 - w_b;
-
-            let da = self.res_delay[act];
-            let db = self.res_delay[other];
-            let la = read_cubic(&self.buf_l, self.write_pos, da);
-            let ra = read_cubic(&self.buf_r, self.write_pos, da);
-            let lb = read_cubic(&self.buf_l, self.write_pos, db);
-            let rb = read_cubic(&self.buf_r, self.write_pos, db);
-
-            self.res_xf_pos += 1.0;
-            if self.res_xf_pos >= self.res_xf_len {
-                self.res_active = other;
-                self.res_xf_active = false;
-            }
-            (la * w_a + lb * w_b, ra * w_a + rb * w_b)
-        } else {
-            let da = self.res_delay[act];
-            (
-                read_cubic(&self.buf_l, self.write_pos, da),
-                read_cubic(&self.buf_r, self.write_pos, da),
-            )
-        };
-
-        self.res_delay[0] = (self.res_delay[0] + delta).clamp(3.0, (DELAY_LEN - 8) as f32);
-        self.res_delay[1] = (self.res_delay[1] + delta).clamp(3.0, (DELAY_LEN - 8) as f32);
-
-        (wet_l, wet_r)
-    }
-
     /// Where the energy of the pitch period around `centre_delay` sits relative to it, in samples
     /// (positive = later): the phase of the period-rate component of the squared signal, scaled
     /// by how concentrated that energy is. Sub-sample smooth, unlike a peak pick.
@@ -820,13 +737,14 @@ impl AutoTune {
     /// eased toward the period's energy centre so output pitch never inherits period-estimate
     /// error and the window stays on the glottal pulse.
     #[inline]
-    fn spawn_grain(&mut self, period: f32, inc: f32, shift: f32, formant_rate: f32, tonal: bool) {
+    fn spawn_grain(&mut self, period: f32, inc: f32, shift: f32, rate: f32, tonal: bool) {
         let out_period = 1.0 / inc;
-        // Two input periods when lowering pitch, two output periods when raising it. The window
-        // centre must not depend on the ratio or pitch changes would shift the output pulses.
-        let half_width = shift.clamp(0.35, 1.0);
+        // Cover at most one input period either side of the centre (two output periods when that
+        // is shorter). The centre must not depend on the ratio or pitch changes would shift the
+        // output pulses.
+        let half_width = (shift / rate).clamp(0.35, 1.0);
         // Smallest centre delay that keeps a faster-than-realtime grain behind the write head.
-        let d_min = (out_period * (half_width * (formant_rate - 1.0) - 1.0)).max(0.0) + 8.0;
+        let d_min = (out_period * (half_width * (rate - 1.0) - 1.0)).max(0.0) + 8.0;
         let steps = ((self.ana_delay - d_min) / period - 0.5).round();
         let mut d = self.ana_delay - steps * period;
         if tonal {
@@ -841,8 +759,8 @@ impl AutoTune {
         self.ana_delay = d;
 
         let to_centre = (1.0 - self.syn_phase) * out_period;
-        let mut read_delay = d + formant_rate * to_centre;
-        if !tonal && formant_rate == 1.0 {
+        let mut read_delay = d + rate * to_centre;
+        if !tonal && rate == 1.0 {
             // Unshifted pass-through needs no sub-sample timing; a whole-sample tap is lossless.
             read_delay = read_delay.round();
         }
@@ -852,18 +770,17 @@ impl AutoTune {
                 phase: self.syn_phase,
                 half_width,
                 read_delay,
+                rate,
+                // Keep loudness steady when the pulse rate or pulse length changes.
+                gain: (rate / shift).sqrt(),
             };
         }
     }
 
+    /// One output sample of the grain shifter. `resample` reads grains at the pitch ratio
+    /// (Classic: formants follow the pitch); otherwise at `formant_rate` (Throat).
     #[inline(always)]
-    fn step_psola(&mut self, period: f32, formant_rate: f32) -> (f32, f32) {
-        if !self.psola_live {
-            self.psola_live = true;
-            self.grains = [PsolaGrain::default(); MAX_GRAINS];
-            self.syn_phase = 0.0;
-            self.ana_delay = period;
-        }
+    fn step_shifter(&mut self, period: f32, formant_rate: f32, resample: bool) -> (f32, f32) {
         // Unvoiced input passes through as unity-rate grains: windows sum to one at a fixed delay.
         let tonal = self.voiced_valid && self.unvoiced_s < TONAL_HOLD_S;
         let shift = if tonal { self.ratio } else { 1.0 };
@@ -873,7 +790,8 @@ impl AutoTune {
         self.syn_phase += inc;
         if self.syn_phase >= 1.0 {
             self.syn_phase -= 1.0;
-            self.spawn_grain(period, inc, shift, formant_rate, tonal);
+            let rate = if resample { shift } else { formant_rate };
+            self.spawn_grain(period, inc, shift, rate, tonal);
         }
 
         let mut acc_l = 0.0_f32;
@@ -885,12 +803,12 @@ impl AutoTune {
             let x = ((grain.phase - 1.0) / grain.half_width).abs();
             if x < 1.0 {
                 let t = 1.0 - x;
-                let w = t * t * (3.0 - 2.0 * t);
+                let w = t * t * (3.0 - 2.0 * t) * grain.gain;
                 acc_l += read_cubic(&self.buf_l, self.write_pos, grain.read_delay) * w;
                 acc_r += read_cubic(&self.buf_r, self.write_pos, grain.read_delay) * w;
             }
             grain.phase += inc;
-            grain.read_delay += 1.0 - formant_rate;
+            grain.read_delay += 1.0 - grain.rate;
             if grain.phase >= 1.0 + grain.half_width {
                 grain.active = false;
             }
@@ -907,16 +825,11 @@ impl AutoTune {
 
         let hp_c = one_pole_coeff(1.0 / (TAU * 50.0), sr);
         let tr_c = one_pole_coeff(0.008, sr);
-        let blend_c = one_pole_coeff(0.010, sr);
         let mix_c = one_pole_coeff(0.008, sr);
         let release_c = one_pole_coeff(0.030, sr);
         self.corr_coeff = self.retune_coeff(sr);
         let formant_rate = 100.0 / self.throat;
-        let target_blend = if self.formant_enabled && !self.classic_mode {
-            1.0
-        } else {
-            0.0
-        };
+        let resample = self.classic_mode || !self.formant_enabled;
         let ctrl_k = 1.0 / CTRL_PERIOD as f32;
 
         let mut max_abs = 0.0_f32;
@@ -974,24 +887,7 @@ impl AutoTune {
             self.inv_period += self.inv_period_inc;
             let period = 1.0 / self.inv_period;
 
-            self.formant_blend += (target_blend - self.formant_blend) * blend_c;
-            if (target_blend - self.formant_blend).abs() < 0.001 {
-                self.formant_blend = target_blend;
-            }
-            // Both shifters only overlap while the Classic/Formant toggle crossfades.
-            let res_out = if self.formant_blend < 1.0 {
-                self.step_resampler(sr, period, self.ratio)
-            } else {
-                (0.0, 0.0)
-            };
-            let psola_out = if self.formant_blend > 0.0 {
-                self.step_psola(period, formant_rate)
-            } else {
-                self.psola_live = false;
-                (0.0, 0.0)
-            };
-            let wet_l = res_out.0 + (psola_out.0 - res_out.0) * self.formant_blend;
-            let wet_r = res_out.1 + (psola_out.1 - res_out.1) * self.formant_blend;
+            let (wet_l, wet_r) = self.step_shifter(period, formant_rate, resample);
 
             self.mix_smooth += (self.mix - self.mix_smooth) * mix_c;
             left[i] = x_l + (wet_l - x_l) * self.mix_smooth;

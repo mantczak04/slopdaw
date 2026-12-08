@@ -16,7 +16,7 @@ Read these before making changes:
 
 ## Status
 
-**M0** (workspace, `scripts/check.sh`, CI) and **M1 / v0.1 MVP** (Rust/WASM SIMD128 `AudioWorklet` engine, SAB ring buffers, audio import + demo beat, multi-track volume/pan/mute/solo, WebGPU waveform timeline + playhead + meters) plus **Auto-Tune** (YIN pitch detection + Classic resampler / Formant TD-PSOLA pitch correction), **Pro-EQ** (8-band Cytomic SVF + 2048-pt live FFT), **CLA-2A** (optical compressor + VU meter + FX chain sidebar), **Fresh Air** (dynamic HF harmonic exciter), **Mic Recording** (`getUserMedia` raw capture, OPFS streaming worker, live monitoring, latency compensation), and **Undo/Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`, 64-step history + gesture coalescing) are implemented. Next milestone (**M2**): clip trim/split/fade, OPFS autosave.
+**M0** (workspace, `scripts/check.sh`, CI) and **M1 / v0.1 MVP** (Rust/WASM SIMD128 `AudioWorklet` engine, SAB ring buffers, audio import + demo beat, multi-track volume/pan/mute/solo, WebGPU waveform timeline + playhead + meters) plus **Auto-Tune** (YIN pitch detection + pitch-synchronous grain shifter with Classic / Formant modes), **Pro-EQ** (8-band Cytomic SVF + 2048-pt live FFT), **CLA-2A** (optical compressor + VU meter + FX chain sidebar), **Fresh Air** (dynamic HF harmonic exciter), **Mic Recording** (`getUserMedia` raw capture, OPFS streaming worker, live monitoring, latency compensation), and **Undo/Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`, 64-step history + gesture coalescing) are implemented. Next milestone (**M2**): clip trim/split/fade, OPFS autosave.
 
 ## Stack
 
