@@ -219,10 +219,12 @@ pub struct AutoTune {
     // Per-sample control path
     in_midi: f32,
     midi_inc: f32,
-    midi_ramp_left: u32,
     target_note: f32,
     pull_scale: f32,
+    pull_inc: f32,
     vib_term: f32,
+    vib_inc: f32,
+    ramp_left: u32,
     corr_coeff: f32,
     corr_st: f32,
     transpose_smooth: f32,
@@ -291,10 +293,12 @@ impl AutoTune {
             pitch_slow: 69.0,
             in_midi: 57.0,
             midi_inc: 0.0,
-            midi_ramp_left: 0,
             target_note: 57.0,
             pull_scale: 1.0,
+            pull_inc: 0.0,
             vib_term: 0.0,
+            vib_inc: 0.0,
+            ramp_left: 0,
             corr_coeff: 1.0,
             corr_st: 0.0,
             transpose_smooth: 0.0,
@@ -358,10 +362,12 @@ impl AutoTune {
         self.pitch_slow = 69.0;
         self.in_midi = 57.0;
         self.midi_inc = 0.0;
-        self.midi_ramp_left = 0;
         self.target_note = 57.0;
         self.pull_scale = 1.0;
+        self.pull_inc = 0.0;
         self.vib_term = 0.0;
+        self.vib_inc = 0.0;
+        self.ramp_left = 0;
         self.corr_coeff = 1.0;
         self.corr_st = 0.0;
         self.transpose_smooth = 0.0;
@@ -629,13 +635,7 @@ impl AutoTune {
         }
 
         let midi = 69.0 + 12.0 * (freq_hz / self.detune_hz).log2();
-        if self.voiced_valid {
-            self.midi_inc = (midi - self.in_midi) / hop_len as f32;
-            self.midi_ramp_left = hop_len;
-        } else {
-            self.in_midi = midi;
-            self.midi_ramp_left = 0;
-        }
+        let was_voiced = self.voiced_valid;
         self.voiced_valid = true;
         self.unvoiced_s = 0.0;
         self.prev_tau = tau_exact;
@@ -670,7 +670,7 @@ impl AutoTune {
         let vib_st = (midi - self.pitch_slow).clamp(-1.5, 1.5);
         let hold_vib_ramp = ((self.note_hold_s - 0.10) / 0.12).clamp(0.0, 1.0);
 
-        self.pull_scale = if self.classic_mode {
+        let pull_scale = if self.classic_mode {
             1.0
         } else {
             let dev = (midi - target).abs();
@@ -678,7 +678,21 @@ impl AutoTune {
             let ss = t * t * (3.0 - 2.0 * t);
             (1.0 - (self.flex_tune * 0.01) * (0.72 * ss + 0.28 * pitch_vel_norm)).clamp(0.10, 1.0)
         };
-        self.vib_term = (self.natural_vibrato / 12.0) * vib_st * hold_vib_ramp;
+        let vib_term = (self.natural_vibrato / 12.0) * vib_st * hold_vib_ramp;
+        // Everything multiplied into the per-sample correction glides across the hop; a per-hop
+        // step in any of them is an audible pitch staircase at fast Retune Speeds.
+        if was_voiced {
+            let k = 1.0 / hop_len as f32;
+            self.midi_inc = (midi - self.in_midi) * k;
+            self.pull_inc = (pull_scale - self.pull_scale) * k;
+            self.vib_inc = (vib_term - self.vib_term) * k;
+            self.ramp_left = hop_len;
+        } else {
+            self.in_midi = midi;
+            self.pull_scale = pull_scale;
+            self.vib_term = vib_term;
+            self.ramp_left = 0;
+        }
         self.target_note = target;
         self.corr_coeff = self.retune_coeff(sr);
 
@@ -760,7 +774,7 @@ impl AutoTune {
 
         let to_centre = (1.0 - self.syn_phase) * out_period;
         let mut read_delay = d + rate * to_centre;
-        if !tonal && rate == 1.0 {
+        if !tonal {
             // Unshifted pass-through needs no sub-sample timing; a whole-sample tap is lossless.
             read_delay = read_delay.round();
         }
@@ -781,7 +795,8 @@ impl AutoTune {
     /// (Classic: formants follow the pitch); otherwise at `formant_rate` (Throat).
     #[inline(always)]
     fn step_shifter(&mut self, period: f32, formant_rate: f32, resample: bool) -> (f32, f32) {
-        // Unvoiced input passes through as unity-rate grains: windows sum to one at a fixed delay.
+        // Unvoiced input passes through as unity-rate grains (no pitch, no Throat): windows sum to
+        // one at a fixed delay.
         let tonal = self.voiced_valid && self.unvoiced_s < TONAL_HOLD_S;
         let shift = if tonal { self.ratio } else { 1.0 };
         let inc = self.inv_period * shift;
@@ -790,7 +805,13 @@ impl AutoTune {
         self.syn_phase += inc;
         if self.syn_phase >= 1.0 {
             self.syn_phase -= 1.0;
-            let rate = if resample { shift } else { formant_rate };
+            let rate = if !tonal {
+                1.0
+            } else if resample {
+                shift
+            } else {
+                formant_rate
+            };
             self.spawn_grain(period, inc, shift, rate, tonal);
         }
 
@@ -859,9 +880,11 @@ impl AutoTune {
                 }
             }
 
-            if self.midi_ramp_left > 0 {
-                self.midi_ramp_left -= 1;
+            if self.ramp_left > 0 {
+                self.ramp_left -= 1;
                 self.in_midi += self.midi_inc;
+                self.pull_scale += self.pull_inc;
+                self.vib_term += self.vib_inc;
             }
             if self.voiced_valid {
                 let desired = ((self.target_note - self.in_midi) * self.pull_scale + self.vib_term)

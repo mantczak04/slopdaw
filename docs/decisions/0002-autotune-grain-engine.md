@@ -16,9 +16,9 @@ The first Auto-Tune (`crates/dsp/src/tune.rs`) ran two shifters: a dual-tap resa
 ## Decision
 
 1. **One grain engine for both modes.** Grains are spawned at synthesis marks from a phase accumulator, windowed in the phase domain (smoothstep, centred on the next mark, sums to exactly one at unity). Formant mode reads grains at the Throat rate; Classic mode reads them at the pitch ratio, so formants move with the pitch as with a resampler. The dual-tap resampler and the mode crossfade are deleted.
-2. **Output pitch is set directly.** The detected pitch is ramped per sample across each hop; the correction follows `target - detected` with the Retune Speed time constant; the mark rate is `detected + correction + transpose`. At Retune Speed 0 the two detector terms cancel, so the output sits on the scale note regardless of detector lag or noise.
+2. **Output pitch is set directly.** The detected pitch is ramped per sample across each hop; the correction follows `target - detected` with the Retune Speed time constant; the mark rate is `detected + correction + transpose`. At Retune Speed 0 the two detector terms cancel, so the output sits on the scale note regardless of detector lag or noise. The Flex-Tune pull and Natural Vibrato terms are ramped across the hop the same way, since they multiply straight into the correction.
 3. **Analysis marks are locked, not picked.** Each grain's centre is the previous centre moved by whole input periods, then pulled 75% of the way to the energy centre of that period (phase of the period-rate component of `x^2`). This is sub-sample smooth and keeps period-estimate error out of the output pitch.
-4. **Unvoiced input passes through** as unity-rate grains on a whole-sample tap (lossless), switched after two unvoiced hops (10 ms) rather than the 80 ms note-memory holdover.
+4. **Unvoiced input passes through** as unity-rate grains on a whole-sample tap (lossless: no pitch shift and no Throat), switched after two unvoiced hops (10 ms) rather than the 80 ms note-memory holdover.
 5. **Note retargeting**: a scale note that is clearly closer (0.7 st margin) wins at once; a marginal win must persist 45 ms.
 
 ## Alternatives Considered
@@ -48,7 +48,8 @@ Measured at 48 kHz, before -> after:
 
 - Latency is one to two pitch periods and is not reported to the engine (there is no plugin delay compensation). Classic mode gained about 2-4 ms.
 - Pitch micro-variation (jitter) is rebuilt from the detector's contour rather than passed through, so output is slightly steadier than the input even at slow Retune Speeds.
-- Classic mode no longer transposes unvoiced sounds.
+- Classic mode no longer transposes unvoiced sounds, and Throat does not colour them (reading noise at a non-unity rate dulled an "s" by 2.5-5 dB).
+- All numbers come from synthetic voices; the bench is not in the repo.
 - Raising pitch in Formant mode uses a window of two output periods (shorter than two input periods). At +12 semitones the spectral envelope error is 1.3 dB RMS against 0.3 dB before, in exchange for stable pitch (0.2 c against 5.6 c) and level (-1.2 dB against -6 dB).
 - Known residual: with deep vibrato at Retune Speed 0, each repeated period shifts the lock by about 1.5 samples (an 8-10 cent bump lasting 6 ms, roughly twice a second). Centring the epoch window always would remove it for half a period more latency.
 - Detection cost dominates and is unchanged; the YIN hop (5.3 ms) and window were not touched.
