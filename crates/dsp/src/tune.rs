@@ -38,9 +38,12 @@ const OCTAVE_ESCAPE: f32 = 0.03;
 /// CMNDF dip depth below which a hop is voiced: to start a note, and to stay on the running pitch.
 const VOICED_ON: f32 = 0.30;
 const VOICED_HOLD: f32 = 0.35;
-/// Detector input RMS below which a hop is silence (-66 dBFS: raw, ungained mic takes sit far
-/// below full scale, and the CMNDF test is level-independent anyway).
+/// Detector input RMS below which a hop is silence: an absolute floor (-66 dBFS, raw ungained mic
+/// takes sit far below full scale) and a fraction of the recent peak level, which decays at
+/// `LEVEL_DECAY_DB_S`, so a dying vowel tail is not tracked into the consonant that follows.
 const SILENCE_RMS: f32 = 0.0005;
+const SILENCE_REL: f32 = 0.025;
+const LEVEL_DECAY_DB_S: f32 = 20.0;
 
 /// Input voice/instrument range preset (matches Antares Auto-Tune Pro Input Type).
 #[repr(u8)]
@@ -223,6 +226,7 @@ pub struct AutoTune {
 
     det_ring: [f32; DET_BUF_LEN],
     det_write: usize,
+    level_peak: f32,
     hop_counter: usize,
     unvoiced_s: f32,
 
@@ -300,6 +304,7 @@ impl AutoTune {
             det_lpf: MonoTptLp2::new(2000.0, sr),
             det_ring: [0.0; DET_BUF_LEN],
             det_write: 0,
+            level_peak: 0.0,
             hop_counter: 0,
             unvoiced_s: 0.0,
             voiced_valid: false,
@@ -369,6 +374,7 @@ impl AutoTune {
         self.det_lpf = MonoTptLp2::new(2000.0, sr);
         self.det_ring.fill(0.0);
         self.det_write = 0;
+        self.level_peak = 0.0;
         self.hop_counter = 0;
         self.unvoiced_s = 0.0;
         self.voiced_valid = false;
@@ -563,7 +569,9 @@ impl AutoTune {
             sum_sq += s * s;
         }
         let rms = (sum_sq / win_len as f32).sqrt();
-        if rms < SILENCE_RMS {
+        self.level_peak =
+            rms.max(self.level_peak * 10.0_f32.powf(-LEVEL_DECAY_DB_S * hop_s / 20.0));
+        if rms < SILENCE_RMS.max(SILENCE_REL * self.level_peak) {
             self.on_unvoiced(hop_s);
             return;
         }
