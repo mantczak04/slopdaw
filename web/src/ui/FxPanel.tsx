@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, Match, onCleanup, onMount, Show, Switc
 import { AIR_PRESETS } from "../audio/airPresets";
 import { COMP_PRESETS } from "../audio/compPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
+import { LIMITER_PRESETS } from "../audio/limiterPresets";
 import { MASTER_TRACK_ID } from "../audio/sab";
 import { TUNE_PRESETS } from "../audio/tunePresets";
 import type { AnalyzerMode } from "../render/EqRenderer";
@@ -9,6 +10,7 @@ import { FX_PLUGIN_CATALOG, type FxPluginId, type ProjectController } from "../s
 import { AutoTuneView } from "./AutoTuneView";
 import { Cla2aView } from "./Cla2aView";
 import { FreshAirView } from "./FreshAirView";
+import { LimiterView } from "./LimiterView";
 import { ProEqView } from "./ProEqView";
 
 export interface FxPanelProps {
@@ -118,6 +120,7 @@ export function FxPanel(props: FxPanelProps) {
         comp: props.project.masterComp,
         air: props.project.masterAir,
         tune: props.project.masterTune,
+        limiter: props.project.masterLimiter,
         fxChain: props.project.masterFxChain(),
       };
     }
@@ -129,6 +132,7 @@ export function FxPanel(props: FxPanelProps) {
       comp: track?.comp ?? props.project.masterComp,
       air: track?.air ?? props.project.masterAir,
       tune: track?.tune ?? props.project.masterTune,
+      limiter: track?.limiter ?? props.project.masterLimiter,
       fxChain: track?.fxChain ?? [],
     };
   };
@@ -354,7 +358,7 @@ export function FxPanel(props: FxPanelProps) {
             fallback={
               <div class="fx-empty-pane">
                 <strong>No FX plugins loaded on {targetMeta().name}</strong>
-                <span>Click "+ Add Plugin" on the left to insert Auto-Tune, Pro-EQ, CLA-2A, or Fresh Air.</span>
+                <span>Click "+ Add Plugin" on the left to insert Auto-Tune, Pro-EQ, CLA-2A, Fresh Air, or True-Peak Limiter.</span>
               </div>
             }
           >
@@ -526,6 +530,33 @@ export function FxPanel(props: FxPanelProps) {
                           Slot {slotNum()} of {targetMeta().fxChain.length}
                         </span>
                       </Match>
+
+                      <Match when={pluginId() === "limiter"}>
+                        <select
+                          class="fx-select"
+                          aria-label="Limiter Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyLimiterPreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={LIMITER_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
+
+                        <div class="spacer" />
+
+                        <span class="fx-slot-badge">
+                          Slot {slotNum()} of {targetMeta().fxChain.length}
+                        </span>
+                      </Match>
                     </Switch>
                   </header>
 
@@ -561,6 +592,14 @@ export function FxPanel(props: FxPanelProps) {
                         project={props.project}
                         targetId={props.targetId}
                         tune={targetMeta().tune}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    </Match>
+                    <Match when={pluginId() === "limiter"}>
+                      <LimiterView
+                        project={props.project}
+                        targetId={props.targetId}
+                        limiter={targetMeta().limiter}
                         onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
                       />
                     </Match>

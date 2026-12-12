@@ -3,6 +3,7 @@ pub mod comp;
 pub mod engine;
 pub mod eq;
 pub mod fft;
+pub mod limiter;
 pub mod simd;
 pub mod tune;
 pub mod types;
@@ -18,6 +19,7 @@ pub use fft::{
     AnalyzerTarget, FFT_SIZE, SPECTRUM_BINS, SPECTRUM_FLOOR_DB, SPECTRUM_MAX_HZ, SPECTRUM_MIN_HZ,
     SpectrumAnalyzer,
 };
+pub use limiter::TruePeakLimiter;
 pub use tune::{AutoTune, TuneInputType};
 pub use types::{Db, Hz, LinearGain, Pan, Samples};
 
@@ -139,7 +141,10 @@ mod tests {
                 | ((FxKind::Comp as u32) << 8)
                 | ((FxKind::Eq as u32) << 16)
                 | ((FxKind::Air as u32) << 24),
+            FxKind::Limiter as u32,
         );
+        engine.set_limiter_params(0, true, 4.0, -1.0, 60.0, true);
+        engine.set_limiter_params(MASTER_TARGET_ID, true, 3.0, -1.0, 80.0, true);
         engine.set_tune_params(
             0,
             true,
@@ -1013,5 +1018,41 @@ mod tests {
             out_l[32]
         );
         assert!((out_l[64] - 1.0).abs() < 1e-5, "after xfade: {}", out_l[64]);
+    }
+
+    #[test]
+    fn true_peak_limiter_enforces_ceiling_and_measures_lufs() {
+        let sr = 48_000.0;
+        let mut lim = TruePeakLimiter::new(sr);
+        lim.set_params(true, 12.0, -1.0, 60.0, true);
+        let ceil_lin = Db(-1.0).to_linear().0;
+
+        // Drive a loud 1 kHz stereo sine (+12 dB gain on 0.5 amp -> +6 dBFS) into -1.0 dBTP ceiling.
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut max_out = 0.0_f32;
+        for blk in 0..400 {
+            for i in 0..MAX_BLOCK_SIZE {
+                let n = (blk * MAX_BLOCK_SIZE + i) as f32;
+                let s = (TAU * 1000.0 * n / sr).sin() * 0.5;
+                l[i] = s;
+                r[i] = s;
+            }
+            lim.process_block(&mut l, &mut r, sr);
+            for (&sl, &sr_v) in l.iter().zip(r.iter()) {
+                assert!(sl.is_finite() && sr_v.is_finite());
+                max_out = max_out.max(sl.abs()).max(sr_v.abs());
+            }
+        }
+        assert!(
+            max_out <= ceil_lin + 1e-5,
+            "limiter exceeded ceiling: max_out={max_out}, ceil={ceil_lin}"
+        );
+        assert!(lim.gr_db > 3.0, "expected audible GR, got {}", lim.gr_db);
+        assert!(
+            lim.lufs_momentary > -12.0 && lim.lufs_momentary < 0.0,
+            "unexpected momentary LUFS: {}",
+            lim.lufs_momentary
+        );
     }
 }

@@ -19,8 +19,12 @@ pub const TUNE_TELEMETRY_STRIDE: usize = 4;
 pub const TUNE_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
 pub const TELEMETRY_TUNE_OFFSET: usize =
     TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
-pub const TELEMETRY_LEN: usize =
+pub const LIMITER_TELEMETRY_STRIDE: usize = 4;
+pub const LIMITER_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
+pub const TELEMETRY_LIMITER_OFFSET: usize =
     TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
+pub const TELEMETRY_LEN: usize =
+    TELEMETRY_LIMITER_OFFSET + LIMITER_TELEMETRY_TARGETS * LIMITER_TELEMETRY_STRIDE;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -419,9 +423,30 @@ pub extern "C" fn engine_set_tune_params(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn engine_set_fx_order(target_id: u32, packed_order: u32) {
+pub extern "C" fn engine_set_limiter_params(
+    target_id: u32,
+    enabled: u32,
+    gain_db: f32,
+    ceiling_db: f32,
+    release_ms: f32,
+    auto_release: u32,
+) {
     if let Some(engine) = state_mut().engine.as_mut() {
-        engine.set_fx_order_packed(target_id as usize, packed_order);
+        engine.set_limiter_params(
+            target_id as usize,
+            enabled != 0,
+            gain_db,
+            ceiling_db,
+            release_ms,
+            auto_release != 0,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_fx_order(target_id: u32, packed_lo: u32, packed_hi: u32) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_fx_order_packed(target_id as usize, packed_lo, packed_hi);
     }
 }
 
@@ -510,4 +535,17 @@ pub extern "C" fn engine_process(num_samples: usize) {
     s.telemetry[mt_base + 1] = engine.master_tune.target_midi;
     s.telemetry[mt_base + 2] = engine.master_tune.correction_cents;
     s.telemetry[mt_base + 3] = engine.master_tune.input_cents;
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_LIMITER_OFFSET + i * LIMITER_TELEMETRY_STRIDE;
+        s.telemetry[base] = track.limiter.gr_db;
+        s.telemetry[base + 1] = track.limiter.out_tp_db;
+        s.telemetry[base + 2] = track.limiter.lufs_momentary;
+        s.telemetry[base + 3] = track.limiter.lufs_short_term;
+    }
+    let ml_base = TELEMETRY_LIMITER_OFFSET + MASTER_TARGET_ID * LIMITER_TELEMETRY_STRIDE;
+    s.telemetry[ml_base] = engine.master_limiter.gr_db;
+    s.telemetry[ml_base + 1] = engine.master_limiter.out_tp_db;
+    s.telemetry[ml_base + 2] = engine.master_limiter.lufs_momentary;
+    s.telemetry[ml_base + 3] = engine.master_limiter.lufs_short_term;
 }

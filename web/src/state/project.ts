@@ -8,6 +8,7 @@ import {
 } from "../audio/AudioEngineClient";
 import { AIR_PRESETS, createDefaultAirState, type TrackAirState } from "../audio/airPresets";
 import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
+import { LIMITER_PRESETS, createDefaultLimiterState, type TrackLimiterState } from "../audio/limiterPresets";
 import {
   buildScaleNoteMask,
   createDefaultTuneState,
@@ -50,7 +51,7 @@ export interface EqBandSelection extends Selectable {
   readonly bandIdx: number;
 }
 
-export type FxPluginId = "tune" | "eq" | "comp" | "air";
+export type FxPluginId = "tune" | "eq" | "comp" | "air" | "limiter";
 
 export interface FxPluginCatalogItem {
   readonly id: FxPluginId;
@@ -64,6 +65,7 @@ export const FX_PLUGIN_CATALOG: readonly FxPluginCatalogItem[] = [
   { id: "eq", name: "Pro-EQ", category: "EQ", description: "8-Band Parametric EQ & Live FFT" },
   { id: "comp", name: "CLA-2A", category: "Dynamics", description: "Optical Leveling Amplifier" },
   { id: "air", name: "Fresh Air", category: "Exciter", description: "Dynamic Mid & High-Frequency Air Exciter" },
+  { id: "limiter", name: "True-Peak Limiter", category: "Mastering", description: "Lookahead Brickwall Limiter & LUFS Meter" },
 ];
 
 const FX_CODE: Record<FxPluginId, number> = {
@@ -71,10 +73,11 @@ const FX_CODE: Record<FxPluginId, number> = {
   comp: 2,
   air: 3,
   tune: 4,
+  limiter: 5,
 };
-const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air"];
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air", "limiter"];
 
-function packFxOrder(chain: readonly FxPluginId[]): number {
+function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const ordered: FxPluginId[] = [];
   for (const id of chain) {
     if (!ordered.includes(id)) ordered.push(id);
@@ -82,13 +85,14 @@ function packFxOrder(chain: readonly FxPluginId[]): number {
   for (const id of FX_DEFAULT_IDS) {
     if (!ordered.includes(id)) ordered.push(id);
   }
-  return (
+  const lo =
     ((FX_CODE[ordered[0]!] ?? 4) |
       ((FX_CODE[ordered[1]!] ?? 1) << 8) |
       ((FX_CODE[ordered[2]!] ?? 2) << 16) |
       ((FX_CODE[ordered[3]!] ?? 3) << 24)) >>>
-    0
-  );
+    0;
+  const hi = (FX_CODE[ordered[4]!] ?? 5) >>> 0;
+  return [lo, hi];
 }
 
 export interface FxSlotSelection extends Selectable {
@@ -127,6 +131,7 @@ export interface TrackState {
   comp: TrackCompState;
   air: TrackAirState;
   tune: TrackTuneState;
+  limiter: TrackLimiterState;
   fxChain: FxPluginId[];
 }
 
@@ -140,6 +145,7 @@ export interface ProjectSnapshot {
   readonly masterComp: TrackCompState;
   readonly masterAir: TrackAirState;
   readonly masterTune: TrackTuneState;
+  readonly masterLimiter: TrackLimiterState;
   readonly masterFxChain: FxPluginId[];
   readonly tracks: TrackState[];
 }
@@ -203,6 +209,16 @@ function cloneTune(tune: TrackTuneState): TrackTuneState {
   };
 }
 
+function cloneLimiter(lim: TrackLimiterState): TrackLimiterState {
+  return {
+    enabled: lim.enabled,
+    gainDb: lim.gainDb,
+    ceilingDb: lim.ceilingDb,
+    releaseMs: lim.releaseMs,
+    autoRelease: lim.autoRelease,
+  };
+}
+
 function cloneClip(clip: ClipState): ClipState {
   return {
     id: clip.id,
@@ -232,6 +248,7 @@ function cloneTrack(track: TrackState, armedOverride = false): TrackState {
     comp: cloneComp(track.comp),
     air: cloneAir(track.air),
     tune: cloneTune(track.tune),
+    limiter: cloneLimiter(track.limiter),
     fxChain: [...track.fxChain],
   };
 }
@@ -293,6 +310,16 @@ function tuneDspEqual(a: TrackTuneState, b: TrackTuneState): boolean {
 
 function tuneEqual(a: TrackTuneState, b: TrackTuneState): boolean {
   return tuneDspEqual(a, b) && a.key === b.key && a.scale === b.scale;
+}
+
+function limiterEqual(a: TrackLimiterState, b: TrackLimiterState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.gainDb === b.gainDb &&
+    a.ceilingDb === b.ceilingDb &&
+    a.releaseMs === b.releaseMs &&
+    a.autoRelease === b.autoRelease
+  );
 }
 
 function clipEqual(a: ClipState, b: ClipState): boolean {
@@ -368,6 +395,7 @@ function createDefaultTracks(): TrackState[] {
       comp: { ...createDefaultCompState(), enabled: false },
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
+      limiter: createDefaultLimiterState(),
       fxChain: [],
     },
     {
@@ -384,6 +412,7 @@ function createDefaultTracks(): TrackState[] {
       comp: { ...createDefaultCompState(), enabled: false },
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
+      limiter: createDefaultLimiterState(),
       fxChain: [],
     },
   ];
@@ -421,6 +450,9 @@ export class ProjectController {
 
   readonly masterTune: TrackTuneState;
   private readonly setMasterTune: SetStoreFunction<TrackTuneState>;
+
+  readonly masterLimiter: TrackLimiterState;
+  private readonly setMasterLimiter: SetStoreFunction<TrackLimiterState>;
 
   readonly masterFxChain: () => readonly FxPluginId[];
   private readonly setMasterFxChain: (v: readonly FxPluginId[]) => void;
@@ -518,6 +550,10 @@ export class ProjectController {
     });
     this.masterTune = masterTune;
     this.setMasterTune = setMasterTune;
+
+    const [masterLimiter, setMasterLimiter] = createStore<TrackLimiterState>(createDefaultLimiterState());
+    this.masterLimiter = masterLimiter;
+    this.setMasterLimiter = setMasterLimiter;
 
     const [masterFxChain, setMasterFxChain] = createSignal<readonly FxPluginId[]>([]);
     this.masterFxChain = masterFxChain;
@@ -640,6 +676,7 @@ export class ProjectController {
       masterComp: cloneComp(this.masterComp),
       masterAir: cloneAir(this.masterAir),
       masterTune: cloneTune(this.masterTune),
+      masterLimiter: cloneLimiter(this.masterLimiter),
       masterFxChain: [...this.masterFxChain()],
       tracks: cloneTracks(this.tracks),
     };
@@ -753,8 +790,12 @@ export class ProjectController {
     // Filter out clips whose audio asset failed to load so we never reference missing audio.
     const restoredSnapshot: ProjectSnapshot = {
       ...parsed.snapshot,
+      masterLimiter: parsed.snapshot.masterLimiter
+        ? cloneLimiter(parsed.snapshot.masterLimiter)
+        : createDefaultLimiterState(),
       tracks: parsed.snapshot.tracks.map((t) => ({
         ...t,
+        limiter: t.limiter ? cloneLimiter(t.limiter) : createDefaultLimiterState(),
         clips: t.clips
           .filter((c) => loadedAssetIds.has(c.assetId))
           .map((c) => ({
@@ -802,6 +843,7 @@ export class ProjectController {
       masterComp: { ...createDefaultCompState(), enabled: false },
       masterAir: { ...createDefaultAirState(), enabled: false },
       masterTune: { ...createDefaultTuneState(), enabled: false },
+      masterLimiter: createDefaultLimiterState(),
       masterFxChain: [],
       tracks: createDefaultTracks(),
     };
@@ -1040,6 +1082,12 @@ export class ProjectController {
     }
   }
 
+  private diffSyncLimiter(targetId: number, prevLim: TrackLimiterState, nextLim: TrackLimiterState): void {
+    if (!limiterEqual(prevLim, nextLim)) {
+      this.syncLimiterToEngine(targetId, nextLim);
+    }
+  }
+
   private applySnapshot(prev: ProjectSnapshot, next: ProjectSnapshot): void {
     const armedTrackId = this.armedTrack()?.id ?? null;
     const restoredTracks = cloneTracks(next.tracks, armedTrackId);
@@ -1056,6 +1104,7 @@ export class ProjectController {
     this.setMasterComp(reconcile(cloneComp(next.masterComp)));
     this.setMasterAir(reconcile(cloneAir(next.masterAir)));
     this.setMasterTune(reconcile(cloneTune(next.masterTune)));
+    this.setMasterLimiter(reconcile(cloneLimiter(next.masterLimiter)));
     this.setMasterFxChain([...next.masterFxChain]);
     this.setTracks(reconcile(restoredTracks, { key: "id" }));
 
@@ -1102,10 +1151,11 @@ export class ProjectController {
     this.diffSyncComp(MASTER_TRACK_ID, prev.masterComp, next.masterComp);
     this.diffSyncAir(MASTER_TRACK_ID, prev.masterAir, next.masterAir);
     this.diffSyncTune(MASTER_TRACK_ID, prev.masterTune, next.masterTune);
-    const prevMasterOrder = packFxOrder(prev.masterFxChain);
-    const nextMasterOrder = packFxOrder(next.masterFxChain);
-    if (prevMasterOrder !== nextMasterOrder) {
-      c.setFxOrder(MASTER_TRACK_ID, nextMasterOrder);
+    this.diffSyncLimiter(MASTER_TRACK_ID, prev.masterLimiter, next.masterLimiter);
+    const [prevMasterLo, prevMasterHi] = packFxOrder(prev.masterFxChain);
+    const [nextMasterLo, nextMasterHi] = packFxOrder(next.masterFxChain);
+    if (prevMasterLo !== nextMasterLo || prevMasterHi !== nextMasterHi) {
+      c.setFxOrder(MASTER_TRACK_ID, nextMasterLo, nextMasterHi);
     }
 
     const prevTrackMap = new Map(prev.tracks.map((t) => [t.id, t]));
@@ -1127,7 +1177,9 @@ export class ProjectController {
         this.syncCompToEngine(nextTrack.id, nextTrack.comp);
         this.syncAirToEngine(nextTrack.id, nextTrack.air);
         this.syncTuneToEngine(nextTrack.id, nextTrack.tune);
-        c.setFxOrder(nextTrack.id, packFxOrder(nextTrack.fxChain));
+        this.syncLimiterToEngine(nextTrack.id, nextTrack.limiter);
+        const [lo, hi] = packFxOrder(nextTrack.fxChain);
+        c.setFxOrder(nextTrack.id, lo, hi);
         for (const clip of nextTrack.clips) {
           c.upsertClip(
             nextTrack.id,
@@ -1153,10 +1205,11 @@ export class ProjectController {
       this.diffSyncComp(nextTrack.id, prevTrack.comp, nextTrack.comp);
       this.diffSyncAir(nextTrack.id, prevTrack.air, nextTrack.air);
       this.diffSyncTune(nextTrack.id, prevTrack.tune, nextTrack.tune);
-      const prevOrder = packFxOrder(prevTrack.fxChain);
-      const nextOrder = packFxOrder(nextTrack.fxChain);
-      if (prevOrder !== nextOrder) {
-        c.setFxOrder(nextTrack.id, nextOrder);
+      this.diffSyncLimiter(nextTrack.id, prevTrack.limiter, nextTrack.limiter);
+      const [prevLo, prevHi] = packFxOrder(prevTrack.fxChain);
+      const [nextLo, nextHi] = packFxOrder(nextTrack.fxChain);
+      if (prevLo !== nextLo || prevHi !== nextHi) {
+        c.setFxOrder(nextTrack.id, nextLo, nextHi);
       }
 
       const prevClips = new Map(prevTrack.clips.map((cl) => [cl.id, cl]));
@@ -1251,6 +1304,17 @@ export class ProjectController {
     );
   }
 
+  private syncLimiterToEngine(targetId: number, lim: TrackLimiterState): void {
+    this.audio.commands.setLimiterParams(
+      targetId,
+      lim.enabled,
+      lim.gainDb,
+      lim.ceilingDb,
+      lim.releaseMs,
+      lim.autoRelease,
+    );
+  }
+
   private syncAllToEngine(): void {
     const c = this.audio.commands;
     c.setBpm(this.bpm());
@@ -1261,7 +1325,9 @@ export class ProjectController {
     this.syncCompToEngine(MASTER_TRACK_ID, this.masterComp);
     this.syncAirToEngine(MASTER_TRACK_ID, this.masterAir);
     this.syncTuneToEngine(MASTER_TRACK_ID, this.masterTune);
-    c.setFxOrder(MASTER_TRACK_ID, packFxOrder(this.masterFxChain()));
+    this.syncLimiterToEngine(MASTER_TRACK_ID, this.masterLimiter);
+    const [mLo, mHi] = packFxOrder(this.masterFxChain());
+    c.setFxOrder(MASTER_TRACK_ID, mLo, mHi);
     for (const t of this.tracks) {
       c.setTrackActive(t.id, true);
       c.setTrackGainDb(t.id, t.gainDb);
@@ -1272,7 +1338,9 @@ export class ProjectController {
       this.syncCompToEngine(t.id, t.comp);
       this.syncAirToEngine(t.id, t.air);
       this.syncTuneToEngine(t.id, t.tune);
-      c.setFxOrder(t.id, packFxOrder(t.fxChain));
+      this.syncLimiterToEngine(t.id, t.limiter);
+      const [tLo, tHi] = packFxOrder(t.fxChain);
+      c.setFxOrder(t.id, tLo, tHi);
       for (const clip of t.clips) {
         c.upsertClip(
           t.id,
@@ -1589,6 +1657,7 @@ export class ProjectController {
       comp: { ...createDefaultCompState(), enabled: false },
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
+      limiter: createDefaultLimiterState(),
       fxChain: [],
     };
     this.setTracks(this.tracks.length, track);
@@ -1599,7 +1668,9 @@ export class ProjectController {
     this.syncCompToEngine(id, track.comp);
     this.syncAirToEngine(id, track.air);
     this.syncTuneToEngine(id, track.tune);
-    this.audio.commands.setFxOrder(id, packFxOrder(track.fxChain));
+    this.syncLimiterToEngine(id, track.limiter);
+    const [lo, hi] = packFxOrder(track.fxChain);
+    this.audio.commands.setFxOrder(id, lo, hi);
     return id;
   }
 
@@ -1737,6 +1808,7 @@ export class ProjectController {
     if (pluginId === "eq") return this.getEqState(targetId)?.enabled ?? false;
     if (pluginId === "comp") return this.getCompState(targetId)?.enabled ?? false;
     if (pluginId === "air") return this.getAirState(targetId)?.enabled ?? false;
+    if (pluginId === "limiter") return this.getLimiterState(targetId)?.enabled ?? false;
     return this.getTuneState(targetId)?.enabled ?? false;
   }
 
@@ -1748,6 +1820,8 @@ export class ProjectController {
       this.setCompParams(targetId, { enabled: next });
     } else if (pluginId === "air") {
       this.setAirParams(targetId, { enabled: next });
+    } else if (pluginId === "limiter") {
+      this.setLimiterParams(targetId, { enabled: next });
     } else {
       this.setTuneParams(targetId, { enabled: next });
     }
@@ -1773,6 +1847,11 @@ export class ProjectController {
     return this.tracks.find((t) => t.id === targetId)?.tune;
   }
 
+  getLimiterState(targetId: number): TrackLimiterState | undefined {
+    if (targetId === MASTER_TRACK_ID) return this.masterLimiter;
+    return this.tracks.find((t) => t.id === targetId)?.limiter;
+  }
+
   getFxChain(targetId: number): readonly FxPluginId[] {
     if (targetId === MASTER_TRACK_ID) return this.masterFxChain();
     return this.tracks.find((t) => t.id === targetId)?.fxChain ?? [];
@@ -1784,9 +1863,18 @@ export class ProjectController {
     comp: TrackCompState,
     air: TrackAirState,
     tune: TrackTuneState,
+    limiter?: TrackLimiterState,
   ): boolean {
     return chain.some((p) =>
-      p === "eq" ? eq.enabled : p === "comp" ? comp.enabled : p === "air" ? air.enabled : tune.enabled,
+      p === "eq"
+        ? eq.enabled
+        : p === "comp"
+          ? comp.enabled
+          : p === "air"
+            ? air.enabled
+            : p === "limiter"
+              ? (limiter?.enabled ?? false)
+              : tune.enabled,
     );
   }
 
@@ -1815,7 +1903,8 @@ export class ProjectController {
     } else {
       this.setTracks((t) => t.id === targetId, "fxChain", chain);
     }
-    this.audio.commands.setFxOrder(targetId, packFxOrder(chain));
+    const [lo, hi] = packFxOrder(chain);
+    this.audio.commands.setFxOrder(targetId, lo, hi);
   }
 
   private resetEqDisabled(targetId: number, enabled: boolean): void {
@@ -1882,6 +1971,16 @@ export class ProjectController {
     this.syncTuneToEngine(targetId, fresh);
   }
 
+  private resetLimiterState(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultLimiterState(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterLimiter(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "limiter", fresh);
+    }
+    this.syncLimiterToEngine(targetId, fresh);
+  }
+
   addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (chain.includes(pluginId)) return false;
@@ -1895,6 +1994,8 @@ export class ProjectController {
         this.resetCompState(targetId, true);
       } else if (pluginId === "air") {
         this.resetAirState(targetId, true);
+      } else if (pluginId === "limiter") {
+        this.resetLimiterState(targetId, true);
       } else {
         this.resetTuneState(targetId, true);
       }
@@ -1917,6 +2018,8 @@ export class ProjectController {
         this.resetCompState(targetId, false);
       } else if (pluginId === "air") {
         this.resetAirState(targetId, false);
+      } else if (pluginId === "limiter") {
+        this.resetLimiterState(targetId, false);
       } else {
         this.resetTuneState(targetId, false);
       }
@@ -1980,6 +2083,37 @@ export class ProjectController {
     if (!preset) return;
     this.runHistoryTx(`CLA-2A Preset: ${preset.name}`, () => {
       this.setCompParams(targetId, { enabled: true, ...preset.state });
+    });
+  }
+
+  setLimiterParams(targetId: number, patch: Partial<TrackLimiterState>): void {
+    const cur = this.getLimiterState(targetId);
+    if (!cur) return;
+    const next: TrackLimiterState = {
+      enabled: patch.enabled ?? cur.enabled,
+      gainDb: Math.max(0, Math.min(24, Math.round((patch.gainDb ?? cur.gainDb) * 10) / 10)),
+      ceilingDb: Math.max(-12, Math.min(0, Math.round((patch.ceilingDb ?? cur.ceilingDb) * 10) / 10)),
+      releaseMs: Math.max(5, Math.min(500, Math.round(patch.releaseMs ?? cur.releaseMs))),
+      autoRelease: patch.autoRelease ?? cur.autoRelease,
+    };
+    if (limiterEqual(cur, next)) return;
+
+    const discrete = next.enabled !== cur.enabled || next.autoRelease !== cur.autoRelease;
+    this.recordUndo("Adjust True-Peak Limiter", discrete ? undefined : `limiter:${targetId}`);
+
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterLimiter(next);
+    } else {
+      this.setTracks((t) => t.id === targetId, "limiter", next);
+    }
+    this.syncLimiterToEngine(targetId, next);
+  }
+
+  applyLimiterPreset(targetId: number, presetName: string): void {
+    const preset = LIMITER_PRESETS.find((p) => p.name === presetName);
+    if (!preset) return;
+    this.runHistoryTx(`Limiter Preset: ${preset.name}`, () => {
+      this.setLimiterParams(targetId, { enabled: true, ...preset.state });
     });
   }
 

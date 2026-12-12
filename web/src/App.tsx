@@ -894,6 +894,7 @@ export default function App() {
                   project.masterComp,
                   project.masterAir,
                   project.masterTune,
+                  project.masterLimiter,
                 )
                   ? "fx-has-active"
                   : ""
@@ -1059,7 +1060,7 @@ export default function App() {
             {(track) => {
               const fxCount = () => track.fxChain.length;
               const fxActive = () =>
-                project.hasActiveFx(track.fxChain, track.eq, track.comp, track.air, track.tune);
+                project.hasActiveFx(track.fxChain, track.eq, track.comp, track.air, track.tune, track.limiter);
               return (
                 <div class={`track-header ${track.armed ? "armed" : ""}`}>
                   <div class="track-color-bar" style={{ background: track.color }} />

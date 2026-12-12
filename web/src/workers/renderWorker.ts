@@ -1,6 +1,7 @@
 import type { TrackAirState } from "../audio/airPresets";
 import type { TrackCompState } from "../audio/compPresets";
 import type { TrackEqState } from "../audio/eqMath";
+import type { TrackLimiterState } from "../audio/limiterPresets";
 import { MASTER_TRACK_ID, splitU64 } from "../audio/sab";
 import { packTuneFlags, type TrackTuneState } from "../audio/tunePresets";
 import { encodeStereoWav, type WavBitDepth } from "../audio/wavEncode";
@@ -81,7 +82,15 @@ interface RenderWasmExports {
     throat: number,
     mix: number,
   ): void;
-  engine_set_fx_order(targetId: number, packedOrder: number): void;
+  engine_set_limiter_params(
+    targetId: number,
+    enabled: number,
+    gainDb: number,
+    ceilingDb: number,
+    releaseMs: number,
+    autoRelease: number,
+  ): void;
+  engine_set_fx_order(targetId: number, packedLo: number, packedHi: number): void;
   engine_process(numSamples: number): void;
 }
 
@@ -101,10 +110,11 @@ const FX_CODE: Record<FxPluginId, number> = {
   comp: 2,
   air: 3,
   tune: 4,
+  limiter: 5,
 };
-const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air"];
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air", "limiter"];
 
-function packFxOrder(chain: readonly FxPluginId[]): number {
+function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const ordered: FxPluginId[] = [];
   for (const id of chain) {
     if (!ordered.includes(id)) ordered.push(id);
@@ -112,13 +122,14 @@ function packFxOrder(chain: readonly FxPluginId[]): number {
   for (const id of FX_DEFAULT_IDS) {
     if (!ordered.includes(id)) ordered.push(id);
   }
-  return (
+  const lo =
     ((FX_CODE[ordered[0]!] ?? 4) |
       ((FX_CODE[ordered[1]!] ?? 1) << 8) |
       ((FX_CODE[ordered[2]!] ?? 2) << 16) |
       ((FX_CODE[ordered[3]!] ?? 3) << 24)) >>>
-    0
-  );
+    0;
+  const hi = (FX_CODE[ordered[4]!] ?? 5) >>> 0;
+  return [lo, hi];
 }
 
 function applyEq(w: RenderWasmExports, targetId: number, eq: TrackEqState): void {
@@ -171,6 +182,17 @@ function applyTune(w: RenderWasmExports, targetId: number, tune: TrackTuneState)
   );
 }
 
+function applyLimiter(w: RenderWasmExports, targetId: number, lim: TrackLimiterState): void {
+  w.engine_set_limiter_params(
+    targetId,
+    lim.enabled ? 1 : 0,
+    lim.gainDb,
+    lim.ceilingDb,
+    lim.releaseMs,
+    lim.autoRelease ? 1 : 0,
+  );
+}
+
 async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
   const t0 = performance.now();
   const totalFrames = Math.max(0, Math.round(req.endSample - req.startSample));
@@ -212,7 +234,9 @@ async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
   applyComp(w, MASTER_TRACK_ID, snap.masterComp);
   applyAir(w, MASTER_TRACK_ID, snap.masterAir);
   applyTune(w, MASTER_TRACK_ID, snap.masterTune);
-  w.engine_set_fx_order(MASTER_TRACK_ID, packFxOrder(snap.masterFxChain));
+  applyLimiter(w, MASTER_TRACK_ID, snap.masterLimiter);
+  const [mLo, mHi] = packFxOrder(snap.masterFxChain);
+  w.engine_set_fx_order(MASTER_TRACK_ID, mLo, mHi);
 
   for (const t of snap.tracks) {
     w.engine_set_track_active(t.id, 1);
@@ -224,7 +248,9 @@ async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
     applyComp(w, t.id, t.comp);
     applyAir(w, t.id, t.air);
     applyTune(w, t.id, t.tune);
-    w.engine_set_fx_order(t.id, packFxOrder(t.fxChain));
+    applyLimiter(w, t.id, t.limiter);
+    const [tLo, tHi] = packFxOrder(t.fxChain);
+    w.engine_set_fx_order(t.id, tLo, tHi);
     for (const clip of t.clips) {
       const [stLo, stHi] = splitU64(clip.startSample);
       const [ofLo, ofHi] = splitU64(clip.offsetSample);

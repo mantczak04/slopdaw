@@ -15,7 +15,10 @@ export const TELEMETRY_AIR_OFFSET = TELEMETRY_COMP_OFFSET + COMP_TELEMETRY_TARGE
 export const TUNE_TELEMETRY_STRIDE = 4;
 export const TUNE_TELEMETRY_TARGETS = MAX_TRACKS + 1;
 export const TELEMETRY_TUNE_OFFSET = TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGETS * AIR_TELEMETRY_STRIDE;
-export const WASM_TELEMETRY_LEN = TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
+export const LIMITER_TELEMETRY_STRIDE = 4;
+export const LIMITER_TELEMETRY_TARGETS = MAX_TRACKS + 1;
+export const TELEMETRY_LIMITER_OFFSET = TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
+export const WASM_TELEMETRY_LEN = TELEMETRY_LIMITER_OFFSET + LIMITER_TELEMETRY_TARGETS * LIMITER_TELEMETRY_STRIDE;
 export const TELEMETRY_MIC_OFFSET = WASM_TELEMETRY_LEN;
 export const TELEMETRY_LEN = TELEMETRY_MIC_OFFSET + 3; // [micPeakL, micPeakR, micClipped]
 
@@ -52,6 +55,7 @@ export const enum CmdKind {
   SetRecording = 22,
   SetAirParams = 23,
   SetTuneParams = 24,
+  SetLimiterParams = 25,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -127,6 +131,26 @@ export function readTelemetryTuneCorrectionCents(view: Float32Array, targetId: n
 export function readTelemetryTuneInputCents(view: Float32Array, targetId: number): number {
   const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
   return view[TELEMETRY_TUNE_OFFSET + idx * TUNE_TELEMETRY_STRIDE + 3] ?? 0;
+}
+
+export function readTelemetryLimiterGr(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_LIMITER_OFFSET + idx * LIMITER_TELEMETRY_STRIDE] ?? 0;
+}
+
+export function readTelemetryLimiterTp(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_LIMITER_OFFSET + idx * LIMITER_TELEMETRY_STRIDE + 1] ?? -60;
+}
+
+export function readTelemetryLimiterLufsM(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_LIMITER_OFFSET + idx * LIMITER_TELEMETRY_STRIDE + 2] ?? -60;
+}
+
+export function readTelemetryLimiterLufsS(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_LIMITER_OFFSET + idx * LIMITER_TELEMETRY_STRIDE + 3] ?? -60;
 }
 
 export function readTelemetryMicPeakL(view: Float32Array): number {
@@ -410,11 +434,31 @@ export class CommandRingWriter {
     });
   }
 
-  setFxOrder(targetId: number, packedOrder: number): void {
+  setLimiterParams(
+    targetId: number,
+    enabled: boolean,
+    gainDb: number,
+    ceilingDb: number,
+    releaseMs: number,
+    autoRelease: boolean,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetLimiterParams;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = enabled ? 1 : 0;
+      f[b + 3] = gainDb;
+      f[b + 4] = ceilingDb;
+      f[b + 5] = releaseMs;
+      u[b + 6] = autoRelease ? 1 : 0;
+    });
+  }
+
+  setFxOrder(targetId: number, packedLo: number, packedHi: number): void {
     this.push((b, u) => {
       u[b] = CmdKind.SetFxOrder;
       u[b + 1] = targetId >>> 0;
-      u[b + 2] = packedOrder >>> 0;
+      u[b + 2] = packedLo >>> 0;
+      u[b + 3] = packedHi >>> 0;
     });
   }
 

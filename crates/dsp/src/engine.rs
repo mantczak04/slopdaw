@@ -4,6 +4,7 @@ use crate::air::FreshAirExciter;
 use crate::comp::{AnalogMode, CompMode, OptoCompressor};
 use crate::eq::{EqFilterType, EqSlope, ParametricEq};
 use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
+use crate::limiter::TruePeakLimiter;
 use crate::simd::{apply_gain_ramp, flush_denormal, mix_add_gain, peak_and_sum_sq};
 use crate::tune::{AutoTune, TuneInputType};
 use crate::types::{Db, Hz, LinearGain, Pan, Samples};
@@ -15,7 +16,7 @@ pub const MONITOR_TRACK_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
-pub const MAX_FX_SLOTS: usize = 4;
+pub const MAX_FX_SLOTS: usize = 5;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum FxKind {
     Comp = 2,
     Air = 3,
     Tune = 4,
+    Limiter = 5,
 }
 
 impl FxKind {
@@ -34,20 +36,30 @@ impl FxKind {
             2 => Some(Self::Comp),
             3 => Some(Self::Air),
             4 => Some(Self::Tune),
+            5 => Some(Self::Limiter),
             _ => None,
         }
     }
 }
 
-pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] =
-    [FxKind::Tune, FxKind::Eq, FxKind::Comp, FxKind::Air];
+pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] = [
+    FxKind::Tune,
+    FxKind::Eq,
+    FxKind::Comp,
+    FxKind::Air,
+    FxKind::Limiter,
+];
 
 #[inline]
-fn unpack_fx_order(packed: u32) -> [FxKind; MAX_FX_SLOTS] {
+fn unpack_fx_order(packed_lo: u32, packed_hi: u32) -> [FxKind; MAX_FX_SLOTS] {
     let mut order = DEFAULT_FX_ORDER;
     let mut len = 0usize;
-    for shift in [0_u32, 8, 16, 24] {
-        let byte = ((packed >> shift) & 0xFF) as u8;
+    let packed = (packed_lo as u64) | ((packed_hi as u64) << 32);
+    for slot in 0..8 {
+        if len >= MAX_FX_SLOTS {
+            break;
+        }
+        let byte = ((packed >> (slot * 8)) & 0xFF) as u8;
         if let Some(kind) = FxKind::from_u8(byte)
             && !order[..len].contains(&kind)
         {
@@ -110,6 +122,7 @@ pub struct Track {
     pub comp: OptoCompressor,
     pub air: FreshAirExciter,
     pub tune: Box<AutoTune>,
+    pub limiter: TruePeakLimiter,
     pub fx_order: [FxKind; MAX_FX_SLOTS],
     pub peak_l: f32,
     pub peak_r: f32,
@@ -132,6 +145,7 @@ impl Track {
             comp: OptoCompressor::new(sample_rate),
             air: FreshAirExciter::new(sample_rate),
             tune: Box::new(AutoTune::new(sample_rate)),
+            limiter: TruePeakLimiter::new(sample_rate),
             fx_order: DEFAULT_FX_ORDER,
             peak_l: 0.0,
             peak_r: 0.0,
@@ -172,6 +186,7 @@ pub struct Engine {
     pub master_comp: OptoCompressor,
     pub master_air: FreshAirExciter,
     pub master_tune: Box<AutoTune>,
+    pub master_limiter: TruePeakLimiter,
     pub master_fx_order: [FxKind; MAX_FX_SLOTS],
     pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
@@ -214,6 +229,7 @@ impl Engine {
             master_comp: OptoCompressor::new(sr),
             master_air: FreshAirExciter::new(sr),
             master_tune: Box::new(AutoTune::new(sr)),
+            master_limiter: TruePeakLimiter::new(sr),
             master_fx_order: DEFAULT_FX_ORDER,
             analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
@@ -283,6 +299,7 @@ impl Engine {
                 track.comp = OptoCompressor::new(self.sample_rate);
                 track.air = FreshAirExciter::new(self.sample_rate);
                 track.tune.reset(self.sample_rate);
+                track.limiter = TruePeakLimiter::new(self.sample_rate);
                 track.fx_order = DEFAULT_FX_ORDER;
                 if self.monitor_track == Some(track_id) {
                     self.monitor_track = None;
@@ -448,8 +465,30 @@ impl Engine {
         }
     }
 
-    pub fn set_fx_order_packed(&mut self, target_id: usize, packed: u32) {
-        let order = unpack_fx_order(packed);
+    fn limiter_mut(&mut self, target_id: usize) -> Option<&mut TruePeakLimiter> {
+        if target_id == MASTER_TARGET_ID {
+            Some(&mut self.master_limiter)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| &mut t.limiter)
+        }
+    }
+
+    pub fn set_limiter_params(
+        &mut self,
+        target_id: usize,
+        enabled: bool,
+        gain_db: f32,
+        ceiling_db: f32,
+        release_ms: f32,
+        auto_release: bool,
+    ) {
+        if let Some(lim) = self.limiter_mut(target_id) {
+            lim.set_params(enabled, gain_db, ceiling_db, release_ms, auto_release);
+        }
+    }
+
+    pub fn set_fx_order_packed(&mut self, target_id: usize, packed_lo: u32, packed_hi: u32) {
+        let order = unpack_fx_order(packed_lo, packed_hi);
         if target_id == MASTER_TARGET_ID {
             self.master_fx_order = order;
         } else if let Some(track) = self.tracks.get_mut(target_id) {
@@ -692,6 +731,16 @@ impl Engine {
                         track.tune.decay_meters();
                     }
                 }
+                FxKind::Limiter => {
+                    if track.limiter.is_processing() && (has_signal || track.limiter.has_tail()) {
+                        track
+                            .limiter
+                            .process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    } else {
+                        track.limiter.decay_meters();
+                    }
+                }
             }
         }
 
@@ -760,6 +809,14 @@ impl Engine {
                         self.master_tune.decay_meters();
                     }
                 }
+                FxKind::Limiter => {
+                    if self.master_limiter.is_processing() {
+                        self.master_limiter
+                            .process_block(out_l, out_r, self.sample_rate);
+                    } else {
+                        self.master_limiter.decay_meters();
+                    }
+                }
             }
         }
         self.analyzer.tick();
@@ -800,6 +857,7 @@ impl Engine {
                 track.comp.decay_meters();
                 track.air.decay_meters();
                 track.tune.decay_meters();
+                track.limiter.decay_meters();
                 continue;
             }
 
