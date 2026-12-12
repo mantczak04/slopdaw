@@ -24,7 +24,7 @@ export const REC_RING_MASK = REC_RING_FRAMES - 1;
 export const REC_HEADER_WORDS = 4; // [writeFrame, readFrame, droppedFrames, _pad]
 
 export const CMD_RING_CAPACITY = 1024;
-export const CMD_STRIDE_WORDS = 12;
+export const CMD_STRIDE_WORDS = 14;
 const HEADER_WORDS = 2; // [writeIdx, readIdx]
 
 export const enum CmdKind {
@@ -264,6 +264,8 @@ export class CommandRingWriter {
     offsetSample: number,
     lengthSamples: number,
     gainDb: number,
+    fadeInSamples = 0,
+    fadeOutSamples = 0,
   ): void {
     const [stLo, stHi] = splitU64(startSample);
     const [ofLo, ofHi] = splitU64(offsetSample);
@@ -280,6 +282,8 @@ export class CommandRingWriter {
       u[b + 8] = lnLo;
       u[b + 9] = lnHi;
       f[b + 10] = gainDb;
+      u[b + 11] = Math.max(0, Math.round(fadeInSamples)) >>> 0;
+      u[b + 12] = Math.max(0, Math.round(fadeOutSamples)) >>> 0;
     });
   }
 

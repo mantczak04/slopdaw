@@ -94,14 +94,18 @@ export interface FxSlotSelection extends Selectable {
 
 export type ProjectSelection = ClipSelection | EqBandSelection | FxSlotSelection;
 
+export const MIN_CLIP_SAMPLES = 64;
+
 export interface ClipState {
   readonly id: number;
   readonly assetId: number;
   readonly name: string;
   startSample: number;
-  readonly offsetSample: number;
-  readonly lengthSamples: number;
-  readonly gainDb: number;
+  offsetSample: number;
+  lengthSamples: number;
+  gainDb: number;
+  fadeInSamples: number;
+  fadeOutSamples: number;
 }
 
 export interface TrackState {
@@ -203,6 +207,8 @@ function cloneClip(clip: ClipState): ClipState {
     offsetSample: clip.offsetSample,
     lengthSamples: clip.lengthSamples,
     gainDb: clip.gainDb,
+    fadeInSamples: clip.fadeInSamples,
+    fadeOutSamples: clip.fadeOutSamples,
   };
 }
 
@@ -290,7 +296,9 @@ function clipEqual(a: ClipState, b: ClipState): boolean {
     a.startSample === b.startSample &&
     a.offsetSample === b.offsetSample &&
     a.lengthSamples === b.lengthSamples &&
-    a.gainDb === b.gainDb
+    a.gainDb === b.gainDb &&
+    a.fadeInSamples === b.fadeInSamples &&
+    a.fadeOutSamples === b.fadeOutSamples
   );
 }
 
@@ -387,6 +395,9 @@ export class ProjectController {
 
   readonly metronome: () => boolean;
   private readonly setMetronomeSignal: (v: boolean) => void;
+
+  readonly snapEnabled: () => boolean;
+  private readonly setSnapEnabledSignal: (v: boolean) => void;
 
   readonly masterGainDb: () => number;
   private readonly setMasterGainDbSignal: (v: number) => void;
@@ -527,6 +538,10 @@ export class ProjectController {
     const [metronome, setMetronome] = createSignal(false);
     this.metronome = metronome;
     this.setMetronomeSignal = setMetronome;
+
+    const [snapEnabled, setSnapEnabled] = createSignal(true);
+    this.snapEnabled = snapEnabled;
+    this.setSnapEnabledSignal = setSnapEnabled;
 
     const [masterGainDb, setMasterGainDb] = createSignal(0);
     this.masterGainDb = masterGainDb;
@@ -769,6 +784,8 @@ export class ProjectController {
             clip.offsetSample,
             clip.lengthSamples,
             clip.gainDb,
+            clip.fadeInSamples,
+            clip.fadeOutSamples,
           );
         }
         continue;
@@ -807,6 +824,8 @@ export class ProjectController {
             nc.offsetSample,
             nc.lengthSamples,
             nc.gainDb,
+            nc.fadeInSamples,
+            nc.fadeOutSamples,
           );
         }
       }
@@ -895,7 +914,17 @@ export class ProjectController {
       this.syncTuneToEngine(t.id, t.tune);
       c.setFxOrder(t.id, packFxOrder(t.fxChain));
       for (const clip of t.clips) {
-        c.upsertClip(t.id, clip.id, clip.assetId, clip.startSample, clip.offsetSample, clip.lengthSamples, clip.gainDb);
+        c.upsertClip(
+          t.id,
+          clip.id,
+          clip.assetId,
+          clip.startSample,
+          clip.offsetSample,
+          clip.lengthSamples,
+          clip.gainDb,
+          clip.fadeInSamples,
+          clip.fadeOutSamples,
+        );
       }
     }
     const front = this.focusedFxTarget();
@@ -1888,21 +1917,320 @@ export class ProjectController {
     this.audio.commands.setTrackSolo(trackId, next);
   }
 
+  toggleSnap(): void {
+    const next = !this.snapEnabled();
+    this.setSnapEnabledSignal(next);
+    this.setStatusText(`Grid snap ${next ? "ON" : "OFF"}`);
+  }
+
+  snapSample(sample: number, samplesPerPixel: number, bypass = false): number {
+    const clamped = Math.max(0, Math.round(sample));
+    if (bypass || !this.snapEnabled()) return clamped;
+    const samplesPerBeat = (this.audio.sampleRate * 60) / this.bpm();
+    const beatPx = samplesPerBeat / samplesPerPixel;
+    let step = samplesPerBeat;
+    if (beatPx >= 96) {
+      step = samplesPerBeat / 4; // 16th note
+    } else if (beatPx >= 40) {
+      step = samplesPerBeat / 2; // 8th note
+    } else if (beatPx < 12) {
+      step = samplesPerBeat * 4; // bar
+    }
+    return Math.max(0, Math.round(Math.round(clamped / step) * step));
+  }
+
+  private syncClipToEngine(trackId: number, clip: ClipState): void {
+    this.audio.commands.upsertClip(
+      trackId,
+      clip.id,
+      clip.assetId,
+      clip.startSample,
+      clip.offsetSample,
+      clip.lengthSamples,
+      clip.gainDb,
+      clip.fadeInSamples,
+      clip.fadeOutSamples,
+    );
+  }
+
+  /** Automatically crossfade overlapping clips on the same track. */
+  private applyAutoCrossfades(trackId: number, editedClipId: number): void {
+    const track = this.tracks.find((t) => t.id === trackId);
+    const edited = track?.clips.find((c) => c.id === editedClipId);
+    if (!track || !edited) return;
+
+    const editedStart = edited.startSample;
+    const editedEnd = editedStart + edited.lengthSamples;
+    let editedFi = edited.fadeInSamples;
+    let editedFo = edited.fadeOutSamples;
+    let editedChanged = false;
+
+    for (const other of track.clips) {
+      if (other.id === editedClipId) continue;
+      const otherStart = other.startSample;
+      const otherEnd = otherStart + other.lengthSamples;
+
+      // Case A: other precedes edited and overlaps edited's start
+      if (otherStart < editedStart && otherEnd > editedStart && otherEnd < editedEnd) {
+        const overlap = Math.min(otherEnd - editedStart, edited.lengthSamples, other.lengthSamples);
+        const nextOtherFo = Math.min(overlap, other.lengthSamples - other.fadeInSamples);
+        if (other.fadeOutSamples !== nextOtherFo) {
+          this.setTracks(
+            (t) => t.id === trackId,
+            "clips",
+            (c) => c.id === other.id,
+            "fadeOutSamples",
+            nextOtherFo,
+          );
+          const updatedOther = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === other.id);
+          if (updatedOther) this.syncClipToEngine(trackId, updatedOther);
+        }
+        const nextEditedFi = Math.min(overlap, edited.lengthSamples - editedFo);
+        if (editedFi !== nextEditedFi) {
+          editedFi = nextEditedFi;
+          editedChanged = true;
+        }
+      }
+
+      // Case B: edited precedes other and overlaps other's start
+      if (editedStart < otherStart && editedEnd > otherStart && editedEnd < otherEnd) {
+        const overlap = Math.min(editedEnd - otherStart, edited.lengthSamples, other.lengthSamples);
+        const nextOtherFi = Math.min(overlap, other.lengthSamples - other.fadeOutSamples);
+        if (other.fadeInSamples !== nextOtherFi) {
+          this.setTracks(
+            (t) => t.id === trackId,
+            "clips",
+            (c) => c.id === other.id,
+            "fadeInSamples",
+            nextOtherFi,
+          );
+          const updatedOther = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === other.id);
+          if (updatedOther) this.syncClipToEngine(trackId, updatedOther);
+        }
+        const nextEditedFo = Math.min(overlap, edited.lengthSamples - editedFi);
+        if (editedFo !== nextEditedFo) {
+          editedFo = nextEditedFo;
+          editedChanged = true;
+        }
+      }
+    }
+
+    if (editedChanged) {
+      this.setTracks(
+        (t) => t.id === trackId,
+        "clips",
+        (c) => c.id === editedClipId,
+        { fadeInSamples: editedFi, fadeOutSamples: editedFo },
+      );
+      const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === editedClipId);
+      if (updated) this.syncClipToEngine(trackId, updated);
+    }
+  }
+
   moveClip(trackId: number, clipId: number, newStartSample: number): void {
     const start = Math.max(0, Math.round(newStartSample));
     const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
     if (!clip || clip.startSample === start) return;
     this.recordUndo(`Move ${clip.name}`, `clip:${trackId}:${clipId}:move`);
     this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "startSample", start);
-    this.audio.commands.upsertClip(
-      trackId,
-      clip.id,
-      clip.assetId,
-      start,
-      clip.offsetSample,
-      clip.lengthSamples,
-      clip.gainDb,
-    );
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+    this.applyAutoCrossfades(trackId, clipId);
+  }
+
+  trimClipStart(trackId: number, clipId: number, newStartSample: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    const origEnd = clip.startSample + clip.lengthSamples;
+    const minStart = Math.max(0, clip.startSample - clip.offsetSample);
+    const maxStart = origEnd - MIN_CLIP_SAMPLES;
+    const clampedStart = Math.max(minStart, Math.min(maxStart, Math.round(newStartSample)));
+    const delta = clampedStart - clip.startSample;
+    if (delta === 0) return;
+
+    const nextOffset = clip.offsetSample + delta;
+    const nextLength = clip.lengthSamples - delta;
+    const nextFi = Math.min(clip.fadeInSamples, nextLength);
+    const nextFo = Math.min(clip.fadeOutSamples, nextLength - nextFi);
+
+    this.recordUndo(`Trim ${clip.name}`, `clip:${trackId}:${clipId}:trim-start`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, {
+      startSample: clampedStart,
+      offsetSample: nextOffset,
+      lengthSamples: nextLength,
+      fadeInSamples: nextFi,
+      fadeOutSamples: nextFo,
+    });
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+    this.applyAutoCrossfades(trackId, clipId);
+  }
+
+  trimClipEnd(trackId: number, clipId: number, newEndSample: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    const asset = this.assets.get(clip.assetId);
+    const maxLen = asset ? Math.max(MIN_CLIP_SAMPLES, asset.lengthSamples - clip.offsetSample) : clip.lengthSamples;
+    const nextLength = Math.max(MIN_CLIP_SAMPLES, Math.min(maxLen, Math.round(newEndSample) - clip.startSample));
+    if (nextLength === clip.lengthSamples) return;
+
+    const nextFo = Math.min(clip.fadeOutSamples, nextLength);
+    const nextFi = Math.min(clip.fadeInSamples, nextLength - nextFo);
+
+    this.recordUndo(`Trim ${clip.name}`, `clip:${trackId}:${clipId}:trim-end`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, {
+      lengthSamples: nextLength,
+      fadeInSamples: nextFi,
+      fadeOutSamples: nextFo,
+    });
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+    this.applyAutoCrossfades(trackId, clipId);
+  }
+
+  setClipGainDb(trackId: number, clipId: number, gainDb: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    const clamped = Math.max(-24, Math.min(24, Math.round(gainDb * 10) / 10));
+    if (!clip || clip.gainDb === clamped) return;
+    this.recordUndo(`Clip Gain (${clip.name})`, `clip:${trackId}:${clipId}:gain`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "gainDb", clamped);
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+  }
+
+  setClipFadeIn(trackId: number, clipId: number, fadeInSamples: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    const maxFi = Math.max(0, clip.lengthSamples - clip.fadeOutSamples);
+    const clamped = Math.max(0, Math.min(maxFi, Math.round(fadeInSamples)));
+    if (clip.fadeInSamples === clamped) return;
+    this.recordUndo(`Fade In (${clip.name})`, `clip:${trackId}:${clipId}:fade-in`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "fadeInSamples", clamped);
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+  }
+
+  setClipFadeOut(trackId: number, clipId: number, fadeOutSamples: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    const maxFo = Math.max(0, clip.lengthSamples - clip.fadeInSamples);
+    const clamped = Math.max(0, Math.min(maxFo, Math.round(fadeOutSamples)));
+    if (clip.fadeOutSamples === clamped) return;
+    this.recordUndo(`Fade Out (${clip.name})`, `clip:${trackId}:${clipId}:fade-out`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, "fadeOutSamples", clamped);
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+  }
+
+  resetClipFades(trackId: number, clipId: number): void {
+    const clip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip || (clip.fadeInSamples === 0 && clip.fadeOutSamples === 0)) return;
+    this.recordUndo(`Reset Fades (${clip.name})`);
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, {
+      fadeInSamples: 0,
+      fadeOutSamples: 0,
+    });
+    const updated = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (updated) this.syncClipToEngine(trackId, updated);
+  }
+
+  splitClipAt(trackId: number, clipId: number, splitSample: number): boolean {
+    const track = this.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!track || !clip) return false;
+
+    const cut = Math.round(splitSample);
+    const leftLen = cut - clip.startSample;
+    const rightLen = clip.lengthSamples - leftLen;
+    if (leftLen < MIN_CLIP_SAMPLES || rightLen < MIN_CLIP_SAMPLES) return false;
+
+    this.recordUndo(`Split ${clip.name}`);
+    const leftFi = Math.min(clip.fadeInSamples, leftLen);
+    const rightFo = Math.min(clip.fadeOutSamples, rightLen);
+
+    this.setTracks((t) => t.id === trackId, "clips", (c) => c.id === clipId, {
+      lengthSamples: leftLen,
+      fadeInSamples: leftFi,
+      fadeOutSamples: 0,
+    });
+    const leftClip = this.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (leftClip) this.syncClipToEngine(trackId, leftClip);
+
+    const rightClip: ClipState = {
+      id: this.nextClipId++,
+      assetId: clip.assetId,
+      name: clip.name,
+      startSample: cut,
+      offsetSample: clip.offsetSample + leftLen,
+      lengthSamples: rightLen,
+      gainDb: clip.gainDb,
+      fadeInSamples: 0,
+      fadeOutSamples: rightFo,
+    };
+    this.setTracks((t) => t.id === trackId, "clips", (clips) => [...clips, rightClip]);
+    this.syncClipToEngine(trackId, rightClip);
+    this.selectClip(trackId, rightClip.id);
+    this.setStatusText(`Split ${clip.name}`);
+    return true;
+  }
+
+  splitAtPlayhead(): boolean {
+    const playhead = Math.round(readTelemetryPlayhead(this.audio.telemetry));
+    const sel = this.selection.current();
+    if (sel?.kind === "clip") {
+      if (this.splitClipAt(sel.trackId, sel.clipId, playhead)) {
+        return true;
+      }
+    }
+
+    const targets: { trackId: number; clipId: number }[] = [];
+    for (const track of this.tracks) {
+      for (const clip of track.clips) {
+        const leftLen = playhead - clip.startSample;
+        const rightLen = clip.lengthSamples - leftLen;
+        if (leftLen >= MIN_CLIP_SAMPLES && rightLen >= MIN_CLIP_SAMPLES) {
+          targets.push({ trackId: track.id, clipId: clip.id });
+        }
+      }
+    }
+    if (targets.length === 0) return false;
+
+    this.runHistoryTx(targets.length === 1 ? "Split Clip" : `Split ${targets.length} Clips`, () => {
+      for (const t of targets) {
+        this.splitClipAt(t.trackId, t.clipId, playhead);
+      }
+    });
+    return true;
+  }
+
+  duplicateClip(trackId: number, clipId: number): boolean {
+    const track = this.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!track || !clip) return false;
+
+    this.recordUndo(`Duplicate ${clip.name}`);
+    const dup: ClipState = {
+      id: this.nextClipId++,
+      assetId: clip.assetId,
+      name: clip.name,
+      startSample: clip.startSample + clip.lengthSamples,
+      offsetSample: clip.offsetSample,
+      lengthSamples: clip.lengthSamples,
+      gainDb: clip.gainDb,
+      fadeInSamples: clip.fadeInSamples,
+      fadeOutSamples: clip.fadeOutSamples,
+    };
+    this.setTracks((t) => t.id === trackId, "clips", (clips) => [...clips, dup]);
+    this.syncClipToEngine(trackId, dup);
+    this.selectClip(trackId, dup.id);
+    this.setStatusText(`Duplicated ${clip.name}`);
+    return true;
+  }
+
+  duplicateSelectedClip(): boolean {
+    const sel = this.selection.current();
+    if (sel?.kind !== "clip") return false;
+    return this.duplicateClip(sel.trackId, sel.clipId);
   }
 
   async importFiles(files: FileList | File[], targetTrackId?: number, startSample = 0): Promise<void> {
@@ -1979,16 +2307,10 @@ export class ProjectController {
       offsetSample: Math.max(0, Math.round(offsetSample)),
       lengthSamples: Math.max(1, Math.round(lengthSamples)),
       gainDb: 0,
+      fadeInSamples: 0,
+      fadeOutSamples: 0,
     };
     this.setTracks((t) => t.id === trackId, "clips", (clips) => [...clips, clip]);
-    this.audio.commands.upsertClip(
-      trackId,
-      clip.id,
-      clip.assetId,
-      clip.startSample,
-      clip.offsetSample,
-      clip.lengthSamples,
-      clip.gainDb,
-    );
+    this.syncClipToEngine(trackId, clip);
   }
 }

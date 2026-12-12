@@ -3,7 +3,7 @@
 Pure Rust DSP core with zero external crate dependencies (native-testable, WASM SIMD128-ready).
 
 ## Purpose
-- Owns strong audio newtypes (`Samples`, `Hz`, `Db`, `LinearGain`, `Pan`), multi-track stereo `Engine`, Antares-style `AutoTune`, Cytomic SVF `ParametricEq`, CLA-2A-style `OptoCompressor`, Fresh Air-style `FreshAirExciter`, 2048-pt `SpectrumAnalyzer`, sample-accurate clip scheduling & loop wrapping, metronome, metering, and SIMD128 kernels.
+- Owns strong audio newtypes (`Samples`, `Hz`, `Db`, `LinearGain`, `Pan`), multi-track stereo `Engine`, Antares-style `AutoTune`, Cytomic SVF `ParametricEq`, CLA-2A-style `OptoCompressor`, Fresh Air-style `FreshAirExciter`, 2048-pt `SpectrumAnalyzer`, sample-accurate clip scheduling with equal-power fades/crossfades & loop wrapping, metronome, metering, and SIMD128 kernels.
 - Identical code runs in `AudioWorklet` (real-time) and Web Worker (offline bounce).
 
 ## Entry Points

@@ -49,6 +49,8 @@ interface EngineWasmExports {
     lnLo: number,
     lnHi: number,
     gainDb: number,
+    fadeInSamples: number,
+    fadeOutSamples: number,
   ): number;
   engine_remove_clip(trackId: number, clipId: number): void;
   engine_set_eq_enabled(targetId: number, enabled: number): void;
@@ -235,6 +237,8 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
           u[b + 8] ?? 0,
           u[b + 9] ?? 0,
           f[b + 10] ?? 0,
+          u[b + 11] ?? 0,
+          u[b + 12] ?? 0,
         );
         break;
       case CmdKind.RemoveClip:

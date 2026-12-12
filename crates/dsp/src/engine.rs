@@ -1,4 +1,4 @@
-use core::f32::consts::TAU;
+use core::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::air::FreshAirExciter;
 use crate::comp::{AnalogMode, CompMode, OptoCompressor};
@@ -92,6 +92,8 @@ pub struct Clip {
     pub offset_sample: Samples,
     pub length_samples: Samples,
     pub gain: LinearGain,
+    pub fade_in_samples: Samples,
+    pub fade_out_samples: Samples,
 }
 
 #[derive(Clone, Debug)]
@@ -480,10 +482,16 @@ impl Engine {
     }
 
     /// Insert or update a clip on a track (does not allocate while `clips.len() < MAX_CLIPS_PER_TRACK`).
-    pub fn upsert_clip(&mut self, track_id: usize, clip: Clip) -> bool {
+    pub fn upsert_clip(&mut self, track_id: usize, mut clip: Clip) -> bool {
         let Some(track) = self.tracks.get_mut(track_id) else {
             return false;
         };
+        let max_len = clip.length_samples.0;
+        let fi = clip.fade_in_samples.0.min(max_len);
+        let fo = clip.fade_out_samples.0.min(max_len.saturating_sub(fi));
+        clip.fade_in_samples = Samples(fi);
+        clip.fade_out_samples = Samples(fo);
+
         if let Some(existing) = track.clips.iter_mut().find(|c| c.id == clip.id) {
             *existing = clip;
             return true;
@@ -832,16 +840,76 @@ impl Engine {
                 }
                 let src_off = src_start as usize;
                 let g = clip.gain.0;
-                mix_add_gain(
-                    &mut self.scratch_l[dst_offset..dst_offset + count],
-                    &asset.left[src_off..src_off + count],
-                    g,
-                );
-                mix_add_gain(
-                    &mut self.scratch_r[dst_offset..dst_offset + count],
-                    &asset.right[src_off..src_off + count],
-                    g,
-                );
+                let clip_len = clip.length_samples.0;
+                let fi = clip.fade_in_samples.0.min(clip_len);
+                let fo = clip.fade_out_samples.0.min(clip_len.saturating_sub(fi));
+                let fade_out_start = clip_len - fo;
+                let rel_start = overlap_start - clip_start;
+                let rel_end = rel_start + count as u64;
+
+                if rel_start >= fi && rel_end <= fade_out_start {
+                    mix_add_gain(
+                        &mut self.scratch_l[dst_offset..dst_offset + count],
+                        &asset.left[src_off..src_off + count],
+                        g,
+                    );
+                    mix_add_gain(
+                        &mut self.scratch_r[dst_offset..dst_offset + count],
+                        &asset.right[src_off..src_off + count],
+                        g,
+                    );
+                } else {
+                    let fi_end = if rel_start < fi {
+                        count.min((fi - rel_start) as usize)
+                    } else {
+                        0
+                    };
+                    if fi_end > 0 {
+                        let inv_fi = FRAC_PI_2 / (fi as f32);
+                        for k in 0..fi_end {
+                            let env = (((rel_start + k as u64) as f32 + 0.5) * inv_fi).sin() * g;
+                            self.scratch_l[dst_offset + k] += asset.left[src_off + k] * env;
+                            self.scratch_r[dst_offset + k] += asset.right[src_off + k] * env;
+                        }
+                    }
+
+                    let fo_start = if rel_end > fade_out_start {
+                        if fade_out_start > rel_start {
+                            (fade_out_start - rel_start) as usize
+                        } else {
+                            0
+                        }
+                    } else {
+                        count
+                    };
+                    let mid_start = fi_end;
+                    let mid_end = fo_start.max(mid_start).min(count);
+                    if mid_end > mid_start {
+                        let m_len = mid_end - mid_start;
+                        mix_add_gain(
+                            &mut self.scratch_l
+                                [dst_offset + mid_start..dst_offset + mid_start + m_len],
+                            &asset.left[src_off + mid_start..src_off + mid_start + m_len],
+                            g,
+                        );
+                        mix_add_gain(
+                            &mut self.scratch_r
+                                [dst_offset + mid_start..dst_offset + mid_start + m_len],
+                            &asset.right[src_off + mid_start..src_off + mid_start + m_len],
+                            g,
+                        );
+                    }
+
+                    if fo_start < count && fo > 0 {
+                        let inv_fo = FRAC_PI_2 / (fo as f32);
+                        for k in fo_start..count {
+                            let rem = clip_len - (rel_start + k as u64);
+                            let env = (((rem as f32) - 0.5) * inv_fo).sin() * g;
+                            self.scratch_l[dst_offset + k] += asset.left[src_off + k] * env;
+                            self.scratch_r[dst_offset + k] += asset.right[src_off + k] * env;
+                        }
+                    }
+                }
                 has_signal = true;
             }
 

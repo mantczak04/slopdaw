@@ -252,6 +252,8 @@ pub extern "C" fn engine_upsert_clip(
     len_lo: u32,
     len_hi: u32,
     gain_db: f32,
+    fade_in_samples: u32,
+    fade_out_samples: u32,
 ) -> u32 {
     let Some(engine) = state_mut().engine.as_mut() else {
         return 0;
@@ -265,6 +267,8 @@ pub extern "C" fn engine_upsert_clip(
             offset_sample: Samples(u64_from_parts(offset_lo, offset_hi)),
             length_samples: Samples(u64_from_parts(len_lo, len_hi)),
             gain: Db(gain_db).to_linear(),
+            fade_in_samples: Samples(fade_in_samples as u64),
+            fade_out_samples: Samples(fade_out_samples as u64),
         },
     );
     u32::from(ok)

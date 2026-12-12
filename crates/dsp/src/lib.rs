@@ -73,6 +73,8 @@ mod tests {
                 offset_sample: Samples(0),
                 length_samples: Samples(500),
                 gain: LinearGain::UNITY,
+                fade_in_samples: Samples(32),
+                fade_out_samples: Samples(32),
             }
         ));
 
@@ -903,5 +905,113 @@ mod tests {
             assert!((pa - pb).abs() < 1e-6);
             assert!((sa - sb).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn clip_fades_and_equal_power_crossfade_math() {
+        let mut engine = Engine::new(48_000.0);
+        let ones = vec![1.0_f32; 512];
+        assert!(engine.load_asset(0, ones.clone(), ones));
+        engine.set_track_active(0, true);
+        engine.set_track_gain_db(0, Db(0.0));
+        engine.set_track_pan(0, Pan::CENTER);
+
+        // Single clip with 64-sample fade-in and 64-sample fade-out across 256 samples.
+        assert!(engine.upsert_clip(
+            0,
+            Clip {
+                id: 1,
+                asset_id: 0,
+                start_sample: Samples(0),
+                offset_sample: Samples(0),
+                length_samples: Samples(256),
+                gain: LinearGain::UNITY,
+                fade_in_samples: Samples(64),
+                fade_out_samples: Samples(64),
+            }
+        ));
+        engine.set_playing(true);
+
+        // Prime track/master gain smoothers on silence first? Track starts at gain_l_smooth = 1.0,
+        // pan center has pan_l = cos(pi/4) = FRAC_1_SQRT_2 (~0.7071). Run 2 blocks and check envelope shape.
+        // Set track pan to hard left so pan_l = 1.0 (matches initial gain_l_smooth = 1.0 exactly).
+        engine.set_track_pan(0, Pan::new(-1.0));
+        let mut out_l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut out_r = [0.0_f32; MAX_BLOCK_SIZE];
+        engine.process_block(&mut out_l, &mut out_r);
+        // Sample 0 is near 0, sample 63 near 1, samples 64..128 are flat 1.0.
+        assert!(
+            out_l[0] > 0.0 && out_l[0] < 0.03,
+            "fade-in start: {}",
+            out_l[0]
+        );
+        assert!(
+            out_l[63] > 0.99 && out_l[63] <= 1.0,
+            "fade-in end: {}",
+            out_l[63]
+        );
+        assert!((out_l[64] - 1.0).abs() < 1e-5, "flat mid: {}", out_l[64]);
+        assert!(
+            (out_l[127] - 1.0).abs() < 1e-5,
+            "flat mid end: {}",
+            out_l[127]
+        );
+
+        engine.process_block(&mut out_l, &mut out_r);
+        // Samples 128..192 (indices 0..64) flat 1.0, indices 64..128 fade out to ~0.
+        assert!((out_l[0] - 1.0).abs() < 1e-5, "flat mid2: {}", out_l[0]);
+        assert!(
+            (out_l[63] - 1.0).abs() < 1e-5,
+            "before fade-out: {}",
+            out_l[63]
+        );
+        assert!(
+            out_l[64] > 0.99 && out_l[64] <= 1.0,
+            "fade-out start: {}",
+            out_l[64]
+        );
+        assert!(
+            out_l[127] > 0.0 && out_l[127] < 0.03,
+            "fade-out end: {}",
+            out_l[127]
+        );
+
+        // Equal-power crossfade: two overlapping clips with 64-sample overlap -> a^2 + b^2 == 1.
+        engine.remove_clip(0, 1);
+        assert!(engine.upsert_clip(
+            0,
+            Clip {
+                id: 2,
+                asset_id: 0,
+                start_sample: Samples(0),
+                offset_sample: Samples(0),
+                length_samples: Samples(128),
+                gain: LinearGain::UNITY,
+                fade_in_samples: Samples(0),
+                fade_out_samples: Samples(64),
+            }
+        ));
+        assert!(engine.upsert_clip(
+            0,
+            Clip {
+                id: 3,
+                asset_id: 0,
+                start_sample: Samples(64),
+                offset_sample: Samples(0),
+                length_samples: Samples(128),
+                gain: LinearGain::UNITY,
+                fade_in_samples: Samples(64),
+                fade_out_samples: Samples(0),
+            }
+        ));
+        engine.seek(Samples(64));
+        engine.process_block(&mut out_l, &mut out_r);
+        // At midpoint of 64-sample crossfade (idx 32), sin(pi/4)+cos(pi/4) = sqrt(2) for coherent DC.
+        assert!(
+            (out_l[32] - core::f32::consts::SQRT_2).abs() < 0.02,
+            "xfade mid: {}",
+            out_l[32]
+        );
+        assert!((out_l[64] - 1.0).abs() < 1e-5, "after xfade: {}", out_l[64]);
     }
 }

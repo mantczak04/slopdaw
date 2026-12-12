@@ -201,12 +201,19 @@ export class TimelineRenderer {
     g: number,
     b: number,
     a: number,
+    gainLinear = 1.0,
+    fadeInSamples = 0,
+    fadeOutSamples = 0,
   ): void {
     if (bucketCount <= 0) return;
     const waveTop = clipY + 17;
     const waveH = Math.max(8, clipH - 20);
     const midY = waveTop + waveH * 0.5;
     const halfH = waveH * 0.46;
+    const visGain = Math.max(0.05, Math.min(2.5, gainLinear));
+    const fi = Math.min(fadeInSamples, lengthSamples);
+    const fo = Math.min(fadeOutSamples, Math.max(0, lengthSamples - fi));
+    const foStart = lengthSamples - fo;
 
     const pxStart = Math.floor(visX0);
     const pxEnd = Math.ceil(visX1);
@@ -215,6 +222,14 @@ export class TimelineRenderer {
       const sampleInClip = sampleAtPx - startSample;
       if (sampleInClip < 0 || sampleInClip >= lengthSamples) continue;
       const assetSample = sampleInClip + offsetSample;
+
+      let env = visGain;
+      if (fi > 0 && sampleInClip < fi) {
+        env *= Math.sin(((sampleInClip + 0.5) / fi) * (Math.PI * 0.5));
+      } else if (fo > 0 && sampleInClip >= foStart) {
+        const rem = lengthSamples - sampleInClip;
+        env *= Math.sin((Math.max(0, rem - 0.5) / fo) * (Math.PI * 0.5));
+      }
 
       const b0 = Math.floor(assetSample / blockSize);
       const b1 = Math.max(b0 + 1, Math.ceil((assetSample + view.samplesPerPixel) / blockSize));
@@ -233,12 +248,14 @@ export class TimelineRenderer {
           if (rv > maxRms) maxRms = rv;
         }
       }
-      const peakTopY = midY - maxV * halfH;
-      const peakBotY = midY - minV * halfH;
+      const scaledMax = Math.max(-1, Math.min(1, maxV * env));
+      const scaledMin = Math.max(-1, Math.min(1, minV * env));
+      const peakTopY = midY - scaledMax * halfH;
+      const peakBotY = midY - scaledMin * halfH;
       const peakH = Math.max(1.2, peakBotY - peakTopY);
       this.pushQuad(px, peakTopY, 1, peakH, r, g, b, a * 0.42);
 
-      const rmsAmp = rms ? maxRms : Math.max(Math.abs(minV), Math.abs(maxV)) * 0.56;
+      const rmsAmp = Math.min(1, (rms ? maxRms : Math.max(Math.abs(minV), Math.abs(maxV)) * 0.56) * env);
       const rmsHalfPx = Math.max(0.6, rmsAmp * halfH);
       this.pushQuad(px, midY - rmsHalfPx, 1, rmsHalfPx * 2, r, g, b, a * 0.96);
     }
@@ -354,6 +371,7 @@ export class TimelineRenderer {
         const waveB = isSelected ? cb * 0.72 + 0.28 : cb;
         const waveA = isSelected ? (track.muted ? 0.44 : 1.0) : track.muted ? 0.32 : 0.92;
         const peaks = getPeaks(clip.assetId);
+        const clipGainLin = clip.gainDb === 0 ? 1.0 : Math.pow(10, clip.gainDb / 20);
         if (peaks) {
           const level = selectPeakLevel(peaks, view.samplesPerPixel);
           this.pushWaveformBars(
@@ -373,7 +391,54 @@ export class TimelineRenderer {
             waveG,
             waveB,
             waveA,
+            clipGainLin,
+            clip.fadeInSamples,
+            clip.fadeOutSamples,
           );
+        }
+
+        // Fade-in / fade-out curved shading and top-corner drag handles
+        const fadeTop = clipY + 15;
+        const fadeH = Math.max(4, clipH - 15);
+        const fiPx = clip.fadeInSamples / view.samplesPerPixel;
+        if (fiPx >= 1.5) {
+          const fx0 = Math.max(visX0, x0);
+          const fx1 = Math.min(visX1, x0 + fiPx);
+          const step = Math.max(1, Math.floor((fx1 - fx0) / 48));
+          for (let px = fx0; px < fx1; px += step) {
+            const w = Math.min(step, fx1 - px);
+            const t = Math.max(0, Math.min(1, (px + w * 0.5 - x0) / fiPx));
+            const env = Math.sin(t * Math.PI * 0.5);
+            const curveY = fadeTop + (1 - env) * fadeH;
+            this.pushQuad(px, fadeTop, w, Math.max(0, curveY - fadeTop), 0.02, 0.02, 0.03, 0.48);
+            this.pushQuad(px, curveY - 0.75, w, 1.5, 0.98, 0.85, 0.45, 0.9);
+          }
+        }
+        const foPx = clip.fadeOutSamples / view.samplesPerPixel;
+        if (foPx >= 1.5) {
+          const fx0 = Math.max(visX0, x1 - foPx);
+          const fx1 = Math.min(visX1, x1);
+          const step = Math.max(1, Math.floor((fx1 - fx0) / 48));
+          for (let px = fx0; px < fx1; px += step) {
+            const w = Math.min(step, fx1 - px);
+            const t = Math.max(0, Math.min(1, (x1 - (px + w * 0.5)) / foPx));
+            const env = Math.sin(t * Math.PI * 0.5);
+            const curveY = fadeTop + (1 - env) * fadeH;
+            this.pushQuad(px, fadeTop, w, Math.max(0, curveY - fadeTop), 0.02, 0.02, 0.03, 0.48);
+            this.pushQuad(px, curveY - 0.75, w, 1.5, 0.98, 0.85, 0.45, 0.9);
+          }
+        }
+        if ((isSelected || fiPx >= 2) && x1 - x0 >= 22) {
+          const hx = x0 + fiPx;
+          if (hx >= 0 && hx <= cssW) {
+            this.pushQuad(hx - 3, clipY + 3, 6, 6, 0.98, 0.82, 0.35, isSelected ? 0.96 : 0.65);
+          }
+        }
+        if ((isSelected || foPx >= 2) && x1 - x0 >= 22) {
+          const hx = x1 - foPx;
+          if (hx >= 0 && hx <= cssW) {
+            this.pushQuad(hx - 3, clipY + 3, 6, 6, 0.98, 0.82, 0.35, isSelected ? 0.96 : 0.65);
+          }
         }
 
         // Clip borders drawn on top of waveform bars

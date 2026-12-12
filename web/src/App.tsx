@@ -108,11 +108,17 @@ export default function App() {
   let masterHoldFramesR = 0;
   let masterClipLatched = false;
 
+  type ClipDragMode = "move" | "trim-start" | "trim-end" | "fade-in" | "fade-out";
+
   let dragClip: {
+    mode: ClipDragMode;
     trackId: number;
     clipId: number;
     startMouseX: number;
     origStartSample: number;
+    origEndSample: number;
+    origFadeIn: number;
+    origFadeOut: number;
     moved: boolean;
   } | null = null;
   let scrubbingRuler = false;
@@ -173,9 +179,10 @@ export default function App() {
         const leftPx = Math.max(4, x0 + 6);
         const maxWidthPx = Math.min(x1, width) - leftPx - 6;
         if (maxWidthPx < 18) continue;
+        const gainSuffix = clip.gainDb !== 0 ? ` (${clip.gainDb > 0 ? "+" : ""}${clip.gainDb.toFixed(1)} dB)` : "";
         labels.push({
           id: clip.id,
-          name: clip.name,
+          name: `${clip.name}${gainSuffix}`,
           leftPx,
           topPx: tIdx * TRACK_HEIGHT_PX + 4,
           maxWidthPx,
@@ -376,6 +383,15 @@ export default function App() {
           }
           return;
         }
+        if (keyLower === "d") {
+          if (isTextEditingTarget(e.target)) return;
+          e.preventDefault();
+          if (project.duplicateSelectedClip()) {
+            dragClip = null;
+            setClipMenu(null);
+          }
+          return;
+        }
       }
 
       if (
@@ -400,6 +416,15 @@ export default function App() {
       } else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         void project.toggleRecord();
+      } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (project.splitAtPlayhead()) {
+          dragClip = null;
+          setClipMenu(null);
+        }
+      } else if ((e.key === "g" || e.key === "G") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        project.toggleSnap();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         if (project.selection.removeSelected()) {
           e.preventDefault();
@@ -431,11 +456,30 @@ export default function App() {
         void project.seek(scrollSamples() + x * samplesPerPixel());
       } else if (dragClip) {
         const dx = e.clientX - dragClip.startMouseX;
-        if (!dragClip.moved && Math.abs(dx) < 3) return;
+        if (!dragClip.moved && Math.abs(dx) < 2) return;
         dragClip.moved = true;
-        if (canvasEl) canvasEl.style.cursor = "grabbing";
-        const deltaSamples = dx * samplesPerPixel();
-        project.moveClip(dragClip.trackId, dragClip.clipId, dragClip.origStartSample + deltaSamples);
+        const spp = samplesPerPixel();
+        const deltaSamples = dx * spp;
+        const bypassSnap = e.altKey;
+        if (dragClip.mode === "move") {
+          if (canvasEl) canvasEl.style.cursor = "grabbing";
+          const targetStart = project.snapSample(dragClip.origStartSample + deltaSamples, spp, bypassSnap);
+          project.moveClip(dragClip.trackId, dragClip.clipId, targetStart);
+        } else if (dragClip.mode === "trim-start") {
+          if (canvasEl) canvasEl.style.cursor = "col-resize";
+          const targetStart = project.snapSample(dragClip.origStartSample + deltaSamples, spp, bypassSnap);
+          project.trimClipStart(dragClip.trackId, dragClip.clipId, targetStart);
+        } else if (dragClip.mode === "trim-end") {
+          if (canvasEl) canvasEl.style.cursor = "col-resize";
+          const targetEnd = project.snapSample(dragClip.origEndSample + deltaSamples, spp, bypassSnap);
+          project.trimClipEnd(dragClip.trackId, dragClip.clipId, targetEnd);
+        } else if (dragClip.mode === "fade-in") {
+          if (canvasEl) canvasEl.style.cursor = "ew-resize";
+          project.setClipFadeIn(dragClip.trackId, dragClip.clipId, dragClip.origFadeIn + deltaSamples);
+        } else if (dragClip.mode === "fade-out") {
+          if (canvasEl) canvasEl.style.cursor = "ew-resize";
+          project.setClipFadeOut(dragClip.trackId, dragClip.clipId, dragClip.origFadeOut - deltaSamples);
+        }
       }
     };
 
@@ -470,15 +514,51 @@ export default function App() {
     });
   });
 
-  const getTimelineCoords = (clientX: number, clientY: number): { trackIdx: number; sample: number } | null => {
+  const getTimelineCoords = (
+    clientX: number,
+    clientY: number,
+  ): { trackIdx: number; sample: number; xPx: number; yInTrackPx: number } | null => {
     if (!canvasEl) return null;
     const rect = canvasEl.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
+    const trackIdx = Math.floor(y / TRACK_HEIGHT_PX);
     return {
-      trackIdx: Math.floor(y / TRACK_HEIGHT_PX),
+      trackIdx,
       sample: scrollSamples() + x * samplesPerPixel(),
+      xPx: x,
+      yInTrackPx: y - trackIdx * TRACK_HEIGHT_PX,
     };
+  };
+
+  const hitTestClipZone = (
+    clip: ClipState,
+    xPx: number,
+    yInTrackPx: number,
+  ): ClipDragMode => {
+    const scroll = scrollSamples();
+    const spp = samplesPerPixel();
+    const x0 = (clip.startSample - scroll) / spp;
+    const x1 = (clip.startSample + clip.lengthSamples - scroll) / spp;
+    const widthPx = x1 - x0;
+
+    if (widthPx >= 22 && yInTrackPx >= 0 && yInTrackPx <= 16) {
+      const fiHandleX = x0 + clip.fadeInSamples / spp;
+      const foHandleX = x1 - clip.fadeOutSamples / spp;
+      if (Math.abs(xPx - fiHandleX) <= 8) return "fade-in";
+      if (Math.abs(xPx - foHandleX) <= 8) return "fade-out";
+    }
+    if (widthPx >= 14) {
+      if (xPx - x0 <= 7) return "trim-start";
+      if (x1 - xPx <= 7) return "trim-end";
+    }
+    return "move";
+  };
+
+  const cursorForClipZone = (mode: ClipDragMode): string => {
+    if (mode === "trim-start" || mode === "trim-end") return "col-resize";
+    if (mode === "fade-in" || mode === "fade-out") return "ew-resize";
+    return "grab";
   };
 
   const findClipAt = (trackIdx: number, sample: number): { trackId: number; clip: ClipState } | null => {
@@ -511,11 +591,16 @@ export default function App() {
     const hit = findClipAt(coords.trackIdx, coords.sample);
     if (hit) {
       project.selectClip(hit.trackId, hit.clip.id);
+      const mode = hitTestClipZone(hit.clip, coords.xPx, coords.yInTrackPx);
       dragClip = {
+        mode,
         trackId: hit.trackId,
         clipId: hit.clip.id,
         startMouseX: e.clientX,
         origStartSample: hit.clip.startSample,
+        origEndSample: hit.clip.startSample + hit.clip.lengthSamples,
+        origFadeIn: hit.clip.fadeInSamples,
+        origFadeOut: hit.clip.fadeOutSamples,
         moved: false,
       };
       return;
@@ -529,7 +614,12 @@ export default function App() {
     if (dragClip || scrubbingRuler || !canvasEl) return;
     const coords = getTimelineCoords(e.clientX, e.clientY);
     const hit = coords ? findClipAt(coords.trackIdx, coords.sample) : null;
-    canvasEl.style.cursor = hit ? "grab" : "";
+    if (hit && coords) {
+      const mode = hitTestClipZone(hit.clip, coords.xPx, coords.yInTrackPx);
+      canvasEl.style.cursor = cursorForClipZone(mode);
+    } else {
+      canvasEl.style.cursor = "";
+    }
   };
 
   const handleCanvasContextMenu = (e: MouseEvent) => {
@@ -542,8 +632,8 @@ export default function App() {
     e.preventDefault();
     project.selectClip(hit.trackId, hit.clip.id);
     canvasEl?.focus({ preventScroll: true });
-    const menuW = 190;
-    const menuH = 68;
+    const menuW = 220;
+    const menuH = 216;
     const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
     const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY));
     setClipMenu({ x, y, trackId: hit.trackId, clipId: hit.clip.id, clipName: hit.clip.name });
@@ -706,6 +796,24 @@ export default function App() {
             >
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M4.5 13.5L7 2.5h2l2.5 11h-7zM8 10.5l3-4.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              class={`lcd-btn snap ${project.snapEnabled() ? "active" : ""}`}
+              title="Toggle Grid Snap (G) — Hold Alt while dragging to bypass"
+              onClick={() => project.toggleSnap()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M4 3v5a4 4 0 0 0 8 0V3M4 6h2.2M9.8 6H12" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              class="lcd-btn"
+              title="Split Clip at Playhead (S)"
+              onClick={() => project.splitAtPlayhead()}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M8 2v12M4.5 5.5L2.5 8l2 2.5M11.5 5.5l2 2.5-2 2.5" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </button>
           </div>
@@ -1116,23 +1224,83 @@ export default function App() {
       </For>
 
       <Show when={clipMenu()}>
-        {(menu) => (
-          <div class="clip-context-menu" style={{ left: `${menu().x}px`, top: `${menu().y}px` }}>
-            <div class="clip-menu-header" title={menu().clipName}>
-              {menu().clipName}
+        {(menu) => {
+          const activeClip = () =>
+            project.tracks.find((t) => t.id === menu().trackId)?.clips.find((c) => c.id === menu().clipId);
+          return (
+            <div class="clip-context-menu" style={{ left: `${menu().x}px`, top: `${menu().y}px` }}>
+              <div class="clip-menu-header" title={menu().clipName}>
+                {menu().clipName}
+              </div>
+              <Show when={activeClip()}>
+                {(clip) => (
+                  <div class="clip-menu-gain">
+                    <div class="clip-menu-gain-row">
+                      <span>Clip Gain</span>
+                      <span class="clip-menu-kbd">{formatDb(clip().gainDb)} dB</span>
+                    </div>
+                    <input
+                      class="studio-range"
+                      type="range"
+                      min="-24"
+                      max="24"
+                      step="0.5"
+                      value={clip().gainDb}
+                      title="Double-click to reset to 0.0 dB"
+                      onInput={(e) =>
+                        project.setClipGainDb(menu().trackId, menu().clipId, Number.parseFloat(e.currentTarget.value))
+                      }
+                      onDblClick={() => project.setClipGainDb(menu().trackId, menu().clipId, 0)}
+                    />
+                  </div>
+                )}
+              </Show>
+              <button
+                class="clip-menu-item"
+                onClick={() => {
+                  project.splitClipAt(
+                    menu().trackId,
+                    menu().clipId,
+                    Math.round(readTelemetryPlayhead(project.audio.telemetry)),
+                  );
+                  setClipMenu(null);
+                }}
+              >
+                <span>Split at Playhead</span>
+                <span class="clip-menu-kbd">S</span>
+              </button>
+              <button
+                class="clip-menu-item"
+                onClick={() => {
+                  project.duplicateClip(menu().trackId, menu().clipId);
+                  setClipMenu(null);
+                }}
+              >
+                <span>Duplicate Clip</span>
+                <span class="clip-menu-kbd">Ctrl+D</span>
+              </button>
+              <button
+                class="clip-menu-item"
+                onClick={() => {
+                  project.resetClipFades(menu().trackId, menu().clipId);
+                  setClipMenu(null);
+                }}
+              >
+                <span>Reset Fades</span>
+              </button>
+              <button
+                class="clip-menu-item danger"
+                onClick={() => {
+                  project.removeClip(menu().trackId, menu().clipId);
+                  setClipMenu(null);
+                }}
+              >
+                <span>Delete Clip</span>
+                <span class="clip-menu-kbd">Del</span>
+              </button>
             </div>
-            <button
-              class="clip-menu-item danger"
-              onClick={() => {
-                project.removeClip(menu().trackId, menu().clipId);
-                setClipMenu(null);
-              }}
-            >
-              <span>Delete Clip</span>
-              <span class="clip-menu-kbd">Del</span>
-            </button>
-          </div>
-        )}
+          );
+        }}
       </Show>
 
       <footer class="status-bar">
@@ -1145,7 +1313,7 @@ export default function App() {
         </Show>
         <span class="status-msg">{project.statusText()}</span>
         <div class="spacer" />
-        <span class="shortcut-hint">Space: Play · R: Rec · X: Mixer · Ctrl+Z: Undo · Del: Delete · Ctrl+Scroll: Zoom</span>
+        <span class="shortcut-hint">Space: Play · R: Rec · S: Split · Ctrl+D: Dup · G: Snap · Ctrl+Z: Undo · Del: Delete</span>
         <div class="zoom-bar" title="Timeline Horizontal Zoom">
           <span class="zoom-label">Zoom</span>
           <input
