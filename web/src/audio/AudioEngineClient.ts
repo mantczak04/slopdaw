@@ -49,6 +49,7 @@ export class AudioEngineClient {
   private nextAssetId = 0;
   private readonly freeAssetIds: number[] = [];
   private initPromise: Promise<void> | null = null;
+  onAssetPcm: ((assetId: number, left: Float32Array, right: Float32Array) => void) | null = null;
   sampleRate = 48_000;
 
   constructor() {
@@ -337,8 +338,37 @@ export class AudioEngineClient {
   ): Promise<DecodedAsset> {
     const assetId = this.nextAssetId < MAX_ASSETS ? this.nextAssetId++ : (this.freeAssetIds.shift() ?? 0);
     const peaks = buildPeakPyramid(left, right);
-    const node = this.node!;
+    this.onAssetPcm?.(assetId, left, right);
+    await this.transferAssetToWorklet(assetId, left, right);
+    return { id: assetId, name, sampleRate: sr, lengthSamples, peaks };
+  }
 
+  async loadRestoredAsset(assetId: number, left: Float32Array, right: Float32Array): Promise<void> {
+    await this.ensureStarted();
+    await this.transferAssetToWorklet(assetId, left, right);
+  }
+
+  syncAssetIdCounter(usedAssetIds: Iterable<number>): void {
+    let maxId = -1;
+    const used = new Set<number>();
+    for (const id of usedAssetIds) {
+      used.add(id);
+      if (id > maxId) maxId = id;
+    }
+    this.nextAssetId = Math.min(MAX_ASSETS, maxId + 1);
+    this.freeAssetIds.length = 0;
+    for (let i = 0; i < this.nextAssetId; i++) {
+      if (!used.has(i)) this.freeAssetIds.push(i);
+    }
+  }
+
+  resetAssetIds(): void {
+    this.nextAssetId = 0;
+    this.freeAssetIds.length = 0;
+  }
+
+  private async transferAssetToWorklet(assetId: number, left: Float32Array, right: Float32Array): Promise<void> {
+    const node = this.node!;
     await new Promise<void>((resolve) => {
       const onMsg = (ev: MessageEvent<{ type: string; assetId?: number }>) => {
         if (ev.data.type === "assetLoaded" && ev.data.assetId === assetId) {
@@ -352,8 +382,6 @@ export class AudioEngineClient {
         [left.buffer, right.buffer],
       );
     });
-
-    return { id: assetId, name, sampleRate: sr, lengthSamples, peaks };
   }
 
   freeAsset(assetId: number): void {

@@ -28,10 +28,12 @@ import {
   type EqBandState,
   type TrackEqState,
 } from "../audio/eqMath";
+import { buildPeakPyramid } from "../audio/peaks";
 import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS, MONITOR_TRACK_NONE, readTelemetryPlayhead } from "../audio/sab";
 import type { LiveRecordingPreview } from "../render/TimelineRenderer";
 import { HistoryManager } from "./history";
 import { SelectionManager, type Selectable } from "./selection";
+import { ProjectStorageClient } from "./storage";
 
 export interface ClipSelection extends Selectable {
   readonly kind: "clip";
@@ -313,9 +315,67 @@ const TRACK_COLORS = [
   "#fb923c", // amber orange
 ];
 
+export type AutosaveStatus = "idle" | "saving" | "saved" | "unavailable";
+
+interface SerializedAssetMeta {
+  readonly id: number;
+  readonly name: string;
+  readonly sampleRate: number;
+  readonly lengthSamples: number;
+}
+
+interface SerializedProjectV1 {
+  readonly version: 1;
+  readonly nextClipId: number;
+  readonly nextTakeId: number;
+  readonly snapshot: ProjectSnapshot;
+  readonly assets: readonly SerializedAssetMeta[];
+}
+
+function createDefaultTracks(): TrackState[] {
+  return [
+    {
+      id: 0,
+      name: "Beat",
+      color: TRACK_COLORS[0]!,
+      gainDb: 0,
+      pan: 0,
+      muted: false,
+      solo: false,
+      armed: false,
+      clips: [],
+      eq: { ...createDefaultEqState(), enabled: false },
+      comp: { ...createDefaultCompState(), enabled: false },
+      air: { ...createDefaultAirState(), enabled: false },
+      tune: { ...createDefaultTuneState(), enabled: false },
+      fxChain: [],
+    },
+    {
+      id: 1,
+      name: "Lead Vocal",
+      color: TRACK_COLORS[1]!,
+      gainDb: 0,
+      pan: 0,
+      muted: false,
+      solo: false,
+      armed: false,
+      clips: [],
+      eq: { ...createDefaultEqState(), enabled: false },
+      comp: { ...createDefaultCompState(), enabled: false },
+      air: { ...createDefaultAirState(), enabled: false },
+      tune: { ...createDefaultTuneState(), enabled: false },
+      fxChain: [],
+    },
+  ];
+}
+
 export class ProjectController {
   readonly audio = new AudioEngineClient();
   readonly assets = new Map<number, DecodedAsset>();
+  private readonly storage = new ProjectStorageClient();
+  private readonly pendingRestoredPcm = new Map<number, { left: Float32Array; right: Float32Array }>();
+  private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private opfsAvailable = true;
 
   private nextClipId = 1;
   private nextTakeId = 1;
@@ -405,41 +465,11 @@ export class ProjectController {
   readonly statusText: () => string;
   readonly setStatusText: (v: string) => void;
 
+  readonly autosaveStatus: () => AutosaveStatus;
+  private readonly setAutosaveStatus: (v: AutosaveStatus) => void;
+
   constructor() {
-    const [tracks, setTracks] = createStore<TrackState[]>([
-      {
-        id: 0,
-        name: "Beat",
-        color: TRACK_COLORS[0]!,
-        gainDb: 0,
-        pan: 0,
-        muted: false,
-        solo: false,
-        armed: false,
-        clips: [],
-        eq: { ...createDefaultEqState(), enabled: false },
-        comp: { ...createDefaultCompState(), enabled: false },
-        air: { ...createDefaultAirState(), enabled: false },
-        tune: { ...createDefaultTuneState(), enabled: false },
-        fxChain: [],
-      },
-      {
-        id: 1,
-        name: "Lead Vocal",
-        color: TRACK_COLORS[1]!,
-        gainDb: 0,
-        pan: 0,
-        muted: false,
-        solo: false,
-        armed: false,
-        clips: [],
-        eq: { ...createDefaultEqState(), enabled: false },
-        comp: { ...createDefaultCompState(), enabled: false },
-        air: { ...createDefaultAirState(), enabled: false },
-        tune: { ...createDefaultTuneState(), enabled: false },
-        fxChain: [],
-      },
-    ]);
+    const [tracks, setTracks] = createStore<TrackState[]>(createDefaultTracks());
     this.tracks = tracks;
     this.setTracks = setTracks;
 
@@ -551,6 +581,15 @@ export class ProjectController {
     this.statusText = statusText;
     this.setStatusText = setStatusText;
 
+    const [autosaveStatus, setAutosaveStatus] = createSignal<AutosaveStatus>("idle");
+    this.autosaveStatus = autosaveStatus;
+    this.setAutosaveStatus = setAutosaveStatus;
+
+    this.audio.onAssetPcm = (assetId, left, right) => {
+      if (!this.opfsAvailable) return;
+      void this.storage.saveAsset(assetId, left, right);
+    };
+
     this.selection = new SelectionManager<ProjectSelection>({
       onSelect: (item) => {
         const hint = item.remove ? " — press Delete to remove" : "";
@@ -588,6 +627,7 @@ export class ProjectController {
     if (discarded) {
       this.gcUnusedAssets();
     }
+    this.scheduleAutosave();
   }
 
   private runHistoryTx<T>(label: string, fn: () => T): T {
@@ -597,7 +637,169 @@ export class ProjectController {
       return fn();
     } finally {
       this.historyTxDepth--;
+      this.scheduleAutosave();
     }
+  }
+
+  private scheduleAutosave(): void {
+    if (!this.opfsAvailable) return;
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+    }
+    this.setAutosaveStatus("saving");
+    this.autosaveTimer = setTimeout(() => {
+      this.autosaveTimer = null;
+      void this.flushAutosave();
+    }, 600);
+  }
+
+  private async flushAutosave(): Promise<void> {
+    if (!this.opfsAvailable) return;
+    const snapshot = this.captureSnapshot();
+    const usedIds = new Set<number>();
+    for (const track of snapshot.tracks) {
+      for (const clip of track.clips) {
+        usedIds.add(clip.assetId);
+      }
+    }
+    const assets: SerializedAssetMeta[] = [];
+    for (const id of usedIds) {
+      const asset = this.assets.get(id);
+      if (asset) {
+        assets.push({
+          id: asset.id,
+          name: asset.name,
+          sampleRate: asset.sampleRate,
+          lengthSamples: asset.lengthSamples,
+        });
+      }
+    }
+    const payload: SerializedProjectV1 = {
+      version: 1,
+      nextClipId: this.nextClipId,
+      nextTakeId: this.nextTakeId,
+      snapshot,
+      assets,
+    };
+    const res = await this.storage.saveProject(JSON.stringify(payload));
+    if (!res.available) {
+      this.opfsAvailable = false;
+      this.setAutosaveStatus("unavailable");
+      return;
+    }
+    this.setAutosaveStatus(res.ok ? "saved" : "idle");
+  }
+
+  async restoreFromOpfs(): Promise<boolean> {
+    const loaded = await this.storage.loadProject();
+    if (!loaded.available) {
+      this.opfsAvailable = false;
+      this.setAutosaveStatus("unavailable");
+      return false;
+    }
+    if (!loaded.json) return false;
+
+    let parsed: SerializedProjectV1;
+    try {
+      parsed = JSON.parse(loaded.json) as SerializedProjectV1;
+    } catch {
+      return false;
+    }
+    if (parsed.version !== 1 || !parsed.snapshot || !Array.isArray(parsed.snapshot.tracks)) {
+      return false;
+    }
+
+    const pcmMap = new Map(loaded.assets.map((a) => [a.id, a]));
+    const loadedAssetIds = new Set<number>();
+    for (const meta of parsed.assets ?? []) {
+      const pcm = pcmMap.get(meta.id);
+      if (!pcm) continue;
+      const peaks = buildPeakPyramid(pcm.left, pcm.right);
+      this.assets.set(meta.id, {
+        id: meta.id,
+        name: meta.name,
+        sampleRate: meta.sampleRate,
+        lengthSamples: meta.lengthSamples,
+        peaks,
+      });
+      this.pendingRestoredPcm.set(meta.id, { left: pcm.left, right: pcm.right });
+      loadedAssetIds.add(meta.id);
+    }
+
+    // Filter out clips whose audio asset failed to load so we never reference missing audio.
+    const restoredSnapshot: ProjectSnapshot = {
+      ...parsed.snapshot,
+      tracks: parsed.snapshot.tracks.map((t) => ({
+        ...t,
+        clips: t.clips
+          .filter((c) => loadedAssetIds.has(c.assetId))
+          .map((c) => ({
+            ...c,
+            fadeInSamples: typeof c.fadeInSamples === "number" ? c.fadeInSamples : 0,
+            fadeOutSamples: typeof c.fadeOutSamples === "number" ? c.fadeOutSamples : 0,
+          })),
+      })),
+    };
+
+    const prev = this.captureSnapshot();
+    this.nextClipId = Math.max(1, parsed.nextClipId || 1);
+    this.nextTakeId = Math.max(1, parsed.nextTakeId || 1);
+    this.audio.syncAssetIdCounter(loadedAssetIds);
+    this.history.clear();
+    this.applySnapshot(prev, restoredSnapshot);
+    this.setAutosaveStatus("saved");
+    const clipCount = restoredSnapshot.tracks.reduce((sum, t) => sum + t.clips.length, 0);
+    this.setStatusText(
+      clipCount > 0
+        ? `Restored autosaved session (${restoredSnapshot.tracks.length} tracks, ${clipCount} clips)`
+        : "Restored autosaved session",
+    );
+    return true;
+  }
+
+  async newProject(): Promise<void> {
+    if (this.recording() || this.recTransitioning) return;
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+    }
+    this.audio.commands.setPlaying(false);
+    this.audio.commands.seek(0);
+    this.setPlayingUi(false);
+
+    const prev = this.captureSnapshot();
+    const fresh: ProjectSnapshot = {
+      bpm: 120,
+      loopEnabled: true,
+      loopStartSample: 0,
+      loopEndSample: this.audio.sampleRate * 8,
+      masterGainDb: 0,
+      masterEq: { ...createDefaultEqState(), enabled: false },
+      masterComp: { ...createDefaultCompState(), enabled: false },
+      masterAir: { ...createDefaultAirState(), enabled: false },
+      masterTune: { ...createDefaultTuneState(), enabled: false },
+      masterFxChain: [],
+      tracks: createDefaultTracks(),
+    };
+
+    this.selection.clear();
+    this.history.clear();
+    this.applySnapshot(prev, fresh);
+
+    for (const assetId of Array.from(this.assets.keys())) {
+      this.assets.delete(assetId);
+      this.audio.freeAsset(assetId);
+    }
+    this.pendingRestoredPcm.clear();
+    this.audio.resetAssetIds();
+    this.nextClipId = 1;
+    this.nextTakeId = 1;
+
+    if (this.opfsAvailable) {
+      await this.storage.clearProject();
+      this.setAutosaveStatus("idle");
+    }
+    this.setStatusText("Started new project");
   }
 
   private gcUnusedAssets(): void {
@@ -617,7 +819,11 @@ export class ProjectController {
     for (const assetId of Array.from(this.assets.keys())) {
       if (!used.has(assetId)) {
         this.assets.delete(assetId);
+        this.pendingRestoredPcm.delete(assetId);
         this.audio.freeAsset(assetId);
+        if (this.opfsAvailable) {
+          void this.storage.deleteAsset(assetId);
+        }
       }
     }
   }
@@ -628,6 +834,7 @@ export class ProjectController {
     const entry = this.history.undo(prev);
     if (!entry) return false;
     this.applySnapshot(prev, entry.snapshot);
+    this.scheduleAutosave();
     this.setStatusText(`Undid: ${entry.label}`);
     return true;
   }
@@ -638,6 +845,7 @@ export class ProjectController {
     const entry = this.history.redo(prev);
     if (!entry) return false;
     this.applySnapshot(prev, entry.snapshot);
+    this.scheduleAutosave();
     this.setStatusText(`Redid: ${entry.label}`);
     return true;
   }
@@ -834,6 +1042,13 @@ export class ProjectController {
 
   async ensureAudioReady(): Promise<void> {
     await this.audio.ensureStarted();
+    if (this.pendingRestoredPcm.size > 0) {
+      const entries = Array.from(this.pendingRestoredPcm.entries());
+      this.pendingRestoredPcm.clear();
+      for (const [assetId, pcm] of entries) {
+        await this.audio.loadRestoredAsset(assetId, pcm.left, pcm.right);
+      }
+    }
     if (!this.syncedOnce) {
       this.syncedOnce = true;
       this.syncAllToEngine();

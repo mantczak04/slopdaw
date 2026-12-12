@@ -230,6 +230,7 @@ export default function App() {
     void renderer.init().then((backend) => {
       if (alive) setRendererBackend(backend);
     });
+    void project.restoreFromOpfs();
 
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -695,6 +696,17 @@ export default function App() {
             </button>
             <button class="btn subtle" title="Load Built-in Demo Beat" onClick={() => void project.loadDemoBeat()}>
               Demo
+            </button>
+            <button
+              class="btn subtle"
+              title="Start a New Empty Project (clears autosave)"
+              onClick={() => {
+                if (!hasAnyClips() || window.confirm("Start a new empty project and clear the autosaved session?")) {
+                  void project.newProject();
+                }
+              }}
+            >
+              New
             </button>
             <input
               ref={fileInputEl}
@@ -1310,6 +1322,15 @@ export default function App() {
         </span>
         <Show when={!window.crossOriginIsolated}>
           <span class="badge warn">SAB: unavailable</span>
+        </Show>
+        <Show when={project.autosaveStatus() !== "idle"}>
+          <span class={`badge ${project.autosaveStatus() === "unavailable" ? "warn" : ""}`}>
+            {project.autosaveStatus() === "saving"
+              ? "Saving..."
+              : project.autosaveStatus() === "saved"
+                ? "OPFS Saved"
+                : "OPFS: off"}
+          </span>
         </Show>
         <span class="status-msg">{project.statusText()}</span>
         <div class="spacer" />
