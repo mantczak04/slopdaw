@@ -2,6 +2,7 @@ use core::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::air::FreshAirExciter;
 use crate::comp::{AnalogMode, CompMode, OptoCompressor};
+use crate::deesser::{DeEsser, DeEsserBandMode, DeEsserMode};
 use crate::eq::{EqFilterType, EqSlope, ParametricEq};
 use crate::fft::{AnalyzerTarget, SpectrumAnalyzer};
 use crate::limiter::TruePeakLimiter;
@@ -16,7 +17,7 @@ pub const MONITOR_TRACK_NONE: u32 = 0xFFFF;
 pub const MAX_CLIPS_PER_TRACK: usize = 64;
 pub const MAX_ASSETS: usize = 128;
 pub const MAX_BLOCK_SIZE: usize = 128;
-pub const MAX_FX_SLOTS: usize = 5;
+pub const MAX_FX_SLOTS: usize = 6;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub enum FxKind {
     Air = 3,
     Tune = 4,
     Limiter = 5,
+    DeEsser = 6,
 }
 
 impl FxKind {
@@ -37,6 +39,7 @@ impl FxKind {
             3 => Some(Self::Air),
             4 => Some(Self::Tune),
             5 => Some(Self::Limiter),
+            6 => Some(Self::DeEsser),
             _ => None,
         }
     }
@@ -45,6 +48,7 @@ impl FxKind {
 pub const DEFAULT_FX_ORDER: [FxKind; MAX_FX_SLOTS] = [
     FxKind::Tune,
     FxKind::Eq,
+    FxKind::DeEsser,
     FxKind::Comp,
     FxKind::Air,
     FxKind::Limiter,
@@ -123,6 +127,7 @@ pub struct Track {
     pub air: FreshAirExciter,
     pub tune: Box<AutoTune>,
     pub limiter: TruePeakLimiter,
+    pub deesser: DeEsser,
     pub fx_order: [FxKind; MAX_FX_SLOTS],
     pub peak_l: f32,
     pub peak_r: f32,
@@ -146,6 +151,7 @@ impl Track {
             air: FreshAirExciter::new(sample_rate),
             tune: Box::new(AutoTune::new(sample_rate)),
             limiter: TruePeakLimiter::new(sample_rate),
+            deesser: DeEsser::new(sample_rate),
             fx_order: DEFAULT_FX_ORDER,
             peak_l: 0.0,
             peak_r: 0.0,
@@ -187,6 +193,7 @@ pub struct Engine {
     pub master_air: FreshAirExciter,
     pub master_tune: Box<AutoTune>,
     pub master_limiter: TruePeakLimiter,
+    pub master_deesser: DeEsser,
     pub master_fx_order: [FxKind; MAX_FX_SLOTS],
     pub analyzer: Box<SpectrumAnalyzer>,
     assets: Vec<Option<AudioAsset>>,
@@ -230,6 +237,7 @@ impl Engine {
             master_air: FreshAirExciter::new(sr),
             master_tune: Box::new(AutoTune::new(sr)),
             master_limiter: TruePeakLimiter::new(sr),
+            master_deesser: DeEsser::new(sr),
             master_fx_order: DEFAULT_FX_ORDER,
             analyzer: Box::new(SpectrumAnalyzer::new(sr)),
             assets,
@@ -487,6 +495,43 @@ impl Engine {
         }
     }
 
+    fn deesser_mut(&mut self, target_id: usize) -> Option<&mut DeEsser> {
+        if target_id == MASTER_TARGET_ID {
+            Some(&mut self.master_deesser)
+        } else {
+            self.tracks.get_mut(target_id).map(|t| &mut t.deesser)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_deesser_params(
+        &mut self,
+        target_id: usize,
+        enabled: bool,
+        mode: DeEsserMode,
+        band_mode: DeEsserBandMode,
+        threshold_db: f32,
+        range_db: f32,
+        min_freq_hz: f32,
+        max_freq_hz: f32,
+        lookahead: bool,
+        audition: bool,
+    ) {
+        if let Some(ds) = self.deesser_mut(target_id) {
+            ds.set_params(
+                enabled,
+                mode,
+                band_mode,
+                threshold_db,
+                range_db,
+                min_freq_hz,
+                max_freq_hz,
+                lookahead,
+                audition,
+            );
+        }
+    }
+
     pub fn set_fx_order_packed(&mut self, target_id: usize, packed_lo: u32, packed_hi: u32) {
         let order = unpack_fx_order(packed_lo, packed_hi);
         if target_id == MASTER_TARGET_ID {
@@ -584,6 +629,8 @@ impl Engine {
                         track.comp.decay_meters();
                         track.air.decay_meters();
                         track.tune.decay_meters();
+                        track.limiter.decay_meters();
+                        track.deesser.decay_meters();
                     }
                 }
                 self.scratch_l[..n].copy_from_slice(&in_l[..n]);
@@ -609,10 +656,14 @@ impl Engine {
                 track.comp.decay_meters();
                 track.air.decay_meters();
                 track.tune.decay_meters();
+                track.limiter.decay_meters();
+                track.deesser.decay_meters();
             }
             self.master_comp.decay_meters();
             self.master_air.decay_meters();
             self.master_tune.decay_meters();
+            self.master_limiter.decay_meters();
+            self.master_deesser.decay_meters();
             self.analyzer.decay_silent();
             self.master_peak_l = flush_denormal(self.master_peak_l * 0.85);
             self.master_peak_r = flush_denormal(self.master_peak_r * 0.85);
@@ -741,6 +792,16 @@ impl Engine {
                         track.limiter.decay_meters();
                     }
                 }
+                FxKind::DeEsser => {
+                    if track.deesser.is_processing() && (has_signal || track.deesser.has_tail()) {
+                        track
+                            .deesser
+                            .process_block(scratch_l, scratch_r, sample_rate);
+                        has_signal = true;
+                    } else {
+                        track.deesser.decay_meters();
+                    }
+                }
             }
         }
 
@@ -817,6 +878,14 @@ impl Engine {
                         self.master_limiter.decay_meters();
                     }
                 }
+                FxKind::DeEsser => {
+                    if self.master_deesser.is_processing() {
+                        self.master_deesser
+                            .process_block(out_l, out_r, self.sample_rate);
+                    } else {
+                        self.master_deesser.decay_meters();
+                    }
+                }
             }
         }
         self.analyzer.tick();
@@ -858,6 +927,7 @@ impl Engine {
                 track.air.decay_meters();
                 track.tune.decay_meters();
                 track.limiter.decay_meters();
+                track.deesser.decay_meters();
                 continue;
             }
 

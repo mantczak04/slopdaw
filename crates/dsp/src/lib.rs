@@ -1,5 +1,6 @@
 pub mod air;
 pub mod comp;
+pub mod deesser;
 pub mod engine;
 pub mod eq;
 pub mod fft;
@@ -10,6 +11,7 @@ pub mod types;
 
 pub use air::FreshAirExciter;
 pub use comp::{AnalogMode, CompMode, OptoCompressor, comp_gain_knob_to_db};
+pub use deesser::{DeEsser, DeEsserBandMode, DeEsserMode};
 pub use engine::{
     ANALYZER_TARGET_NONE, AudioAsset, Clip, DEFAULT_FX_ORDER, Engine, FxKind, MASTER_TARGET_ID,
     MAX_ASSETS, MAX_BLOCK_SIZE, MAX_FX_SLOTS, MAX_TRACKS, MONITOR_TRACK_NONE, Track,
@@ -141,7 +143,31 @@ mod tests {
                 | ((FxKind::Comp as u32) << 8)
                 | ((FxKind::Eq as u32) << 16)
                 | ((FxKind::Air as u32) << 24),
-            FxKind::Limiter as u32,
+            (FxKind::DeEsser as u32) | ((FxKind::Limiter as u32) << 8),
+        );
+        engine.set_deesser_params(
+            0,
+            true,
+            DeEsserMode::SingleVocal,
+            DeEsserBandMode::SplitBand,
+            -24.0,
+            10.0,
+            4_500.0,
+            11_500.0,
+            true,
+            false,
+        );
+        engine.set_deesser_params(
+            MASTER_TARGET_ID,
+            true,
+            DeEsserMode::Allround,
+            DeEsserBandMode::SplitBand,
+            -20.0,
+            6.0,
+            5_000.0,
+            12_000.0,
+            true,
+            false,
         );
         engine.set_limiter_params(0, true, 4.0, -1.0, 60.0, true);
         engine.set_limiter_params(MASTER_TARGET_ID, true, 3.0, -1.0, 80.0, true);
@@ -1053,6 +1079,85 @@ mod tests {
             lim.lufs_momentary > -12.0 && lim.lufs_momentary < 0.0,
             "unexpected momentary LUFS: {}",
             lim.lufs_momentary
+        );
+    }
+
+    #[test]
+    fn deesser_attenuates_sibilance_and_preserves_vowels() {
+        let sr = 48_000.0;
+        let mut ds = DeEsser::new(sr);
+        ds.set_params(
+            true,
+            DeEsserMode::SingleVocal,
+            DeEsserBandMode::SplitBand,
+            -24.0,
+            10.0,
+            4_500.0,
+            11_500.0,
+            true,
+            false,
+        );
+
+        let mut l = [0.0_f32; MAX_BLOCK_SIZE];
+        let mut r = [0.0_f32; MAX_BLOCK_SIZE];
+
+        // 1. Pure 300 Hz vowel tone should NOT trigger significant de-essing in Single Vocal mode.
+        let mut vowel_peak = 0.0_f32;
+        for blk in 0..80 {
+            for i in 0..MAX_BLOCK_SIZE {
+                let n = (blk * MAX_BLOCK_SIZE + i) as f32;
+                let s = (TAU * 300.0 * n / sr).sin() * 0.5;
+                l[i] = s;
+                r[i] = s;
+            }
+            ds.process_block(&mut l, &mut r, sr);
+            if blk > 20 {
+                for &v in &l {
+                    assert!(v.is_finite());
+                    vowel_peak = vowel_peak.max(v.abs());
+                }
+            }
+        }
+        assert!(
+            ds.gr_db < 0.5,
+            "vowel falsely triggered de-esser: gr_db={}",
+            ds.gr_db
+        );
+        assert!(
+            (vowel_peak - 0.5).abs() < 0.04,
+            "LR4 split-band should preserve 300 Hz level: peak={vowel_peak}"
+        );
+
+        // 2. Loud 7 kHz sibilant burst should trigger strong GR bounded by range_db (10 dB).
+        let mut sib_peak = 0.0_f32;
+        for blk in 0..80 {
+            for i in 0..MAX_BLOCK_SIZE {
+                let n = (blk * MAX_BLOCK_SIZE + i) as f32;
+                let s = (TAU * 7_000.0 * n / sr).sin() * 0.5;
+                l[i] = s;
+                r[i] = s;
+            }
+            ds.process_block(&mut l, &mut r, sr);
+            if blk > 40 {
+                for &v in &l {
+                    assert!(v.is_finite());
+                    sib_peak = sib_peak.max(v.abs());
+                }
+            }
+        }
+        assert!(
+            ds.gr_db > 5.0 && ds.gr_db <= 10.1,
+            "expected 5..10 dB GR on 7 kHz sibilant, got {}",
+            ds.gr_db
+        );
+        assert!(
+            ds.sib_activity > 0.5,
+            "expected high sibilance activity, got {}",
+            ds.sib_activity
+        );
+        assert!(
+            sib_peak < 0.28,
+            "expected 7 kHz sibilant attenuated below 0.28, got {sib_peak}"
         );
     }
 }

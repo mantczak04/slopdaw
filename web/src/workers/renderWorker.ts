@@ -1,5 +1,6 @@
 import type { TrackAirState } from "../audio/airPresets";
 import type { TrackCompState } from "../audio/compPresets";
+import type { TrackDeEsserState } from "../audio/deesserPresets";
 import type { TrackEqState } from "../audio/eqMath";
 import type { TrackLimiterState } from "../audio/limiterPresets";
 import { MASTER_TRACK_ID, splitU64 } from "../audio/sab";
@@ -90,6 +91,18 @@ interface RenderWasmExports {
     releaseMs: number,
     autoRelease: number,
   ): void;
+  engine_set_deesser_params(
+    targetId: number,
+    enabled: number,
+    mode: number,
+    bandMode: number,
+    thresholdDb: number,
+    rangeDb: number,
+    minFreqHz: number,
+    maxFreqHz: number,
+    lookahead: number,
+    audition: number,
+  ): void;
   engine_set_fx_order(targetId: number, packedLo: number, packedHi: number): void;
   engine_process(numSamples: number): void;
 }
@@ -111,8 +124,9 @@ const FX_CODE: Record<FxPluginId, number> = {
   air: 3,
   tune: 4,
   limiter: 5,
+  deesser: 6,
 };
-const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air", "limiter"];
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "deesser", "comp", "air", "limiter"];
 
 function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const ordered: FxPluginId[] = [];
@@ -125,10 +139,10 @@ function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const lo =
     ((FX_CODE[ordered[0]!] ?? 4) |
       ((FX_CODE[ordered[1]!] ?? 1) << 8) |
-      ((FX_CODE[ordered[2]!] ?? 2) << 16) |
-      ((FX_CODE[ordered[3]!] ?? 3) << 24)) >>>
+      ((FX_CODE[ordered[2]!] ?? 6) << 16) |
+      ((FX_CODE[ordered[3]!] ?? 2) << 24)) >>>
     0;
-  const hi = (FX_CODE[ordered[4]!] ?? 5) >>> 0;
+  const hi = ((FX_CODE[ordered[4]!] ?? 3) | ((FX_CODE[ordered[5]!] ?? 5) << 8)) >>> 0;
   return [lo, hi];
 }
 
@@ -193,6 +207,21 @@ function applyLimiter(w: RenderWasmExports, targetId: number, lim: TrackLimiterS
   );
 }
 
+function applyDeEsser(w: RenderWasmExports, targetId: number, ds: TrackDeEsserState): void {
+  w.engine_set_deesser_params(
+    targetId,
+    ds.enabled ? 1 : 0,
+    ds.mode,
+    ds.bandMode,
+    ds.thresholdDb,
+    ds.rangeDb,
+    ds.minFreqHz,
+    ds.maxFreqHz,
+    ds.lookahead ? 1 : 0,
+    0, // Never bounce soloed sidechain audition into offline WAV export
+  );
+}
+
 async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
   const t0 = performance.now();
   const totalFrames = Math.max(0, Math.round(req.endSample - req.startSample));
@@ -235,6 +264,7 @@ async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
   applyAir(w, MASTER_TRACK_ID, snap.masterAir);
   applyTune(w, MASTER_TRACK_ID, snap.masterTune);
   applyLimiter(w, MASTER_TRACK_ID, snap.masterLimiter);
+  if (snap.masterDeEsser) applyDeEsser(w, MASTER_TRACK_ID, snap.masterDeEsser);
   const [mLo, mHi] = packFxOrder(snap.masterFxChain);
   w.engine_set_fx_order(MASTER_TRACK_ID, mLo, mHi);
 
@@ -249,6 +279,7 @@ async function runOfflineRender(req: OfflineRenderRequest): Promise<void> {
     applyAir(w, t.id, t.air);
     applyTune(w, t.id, t.tune);
     applyLimiter(w, t.id, t.limiter);
+    if (t.deesser) applyDeEsser(w, t.id, t.deesser);
     const [tLo, tHi] = packFxOrder(t.fxChain);
     w.engine_set_fx_order(t.id, tLo, tHi);
     for (const clip of t.clips) {

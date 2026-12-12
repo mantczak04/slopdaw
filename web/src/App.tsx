@@ -895,11 +895,12 @@ export default function App() {
                   project.masterAir,
                   project.masterTune,
                   project.masterLimiter,
+                  project.masterDeEsser,
                 )
                   ? "fx-has-active"
                   : ""
               } ${project.isFxOpen(MASTER_TRACK_ID) ? "fx-open" : ""}`}
-              title="Master Bus FX (Auto-Tune · Pro-EQ · CLA-2A · Fresh Air)"
+              title="Master Bus FX (Auto-Tune · Pro-EQ · Pro-DS · CLA-2A · Fresh Air · Limiter)"
               onClick={() => project.toggleFx(MASTER_TRACK_ID)}
             >
               FX
@@ -1060,7 +1061,15 @@ export default function App() {
             {(track) => {
               const fxCount = () => track.fxChain.length;
               const fxActive = () =>
-                project.hasActiveFx(track.fxChain, track.eq, track.comp, track.air, track.tune, track.limiter);
+                project.hasActiveFx(
+                  track.fxChain,
+                  track.eq,
+                  track.comp,
+                  track.air,
+                  track.tune,
+                  track.limiter,
+                  track.deesser,
+                );
               return (
                 <div class={`track-header ${track.armed ? "armed" : ""}`}>
                   <div class="track-color-bar" style={{ background: track.color }} />

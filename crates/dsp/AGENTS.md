@@ -3,7 +3,7 @@
 Pure Rust DSP core with zero external crate dependencies (native-testable, WASM SIMD128-ready).
 
 ## Purpose
-- Owns strong audio newtypes (`Samples`, `Hz`, `Db`, `LinearGain`, `Pan`), multi-track stereo `Engine`, Antares-style `AutoTune`, Cytomic SVF `ParametricEq`, CLA-2A-style `OptoCompressor`, Fresh Air-style `FreshAirExciter`, lookahead 4× `TruePeakLimiter` + ITU-R BS.1770 LUFS meter, 2048-pt `SpectrumAnalyzer`, sample-accurate clip scheduling with equal-power fades/crossfades & loop wrapping, metronome, metering, and SIMD128 kernels.
+- Owns strong audio newtypes (`Samples`, `Hz`, `Db`, `LinearGain`, `Pan`), multi-track stereo `Engine`, Antares-style `AutoTune`, Cytomic SVF `ParametricEq`, FabFilter Pro-DS-style `DeEsser`, CLA-2A-style `OptoCompressor`, Fresh Air-style `FreshAirExciter`, lookahead 4× `TruePeakLimiter` + ITU-R BS.1770 LUFS meter, 2048-pt `SpectrumAnalyzer`, sample-accurate clip scheduling with equal-power fades/crossfades & loop wrapping, metronome, metering, and SIMD128 kernels.
 - Identical code runs in `AudioWorklet` (real-time) and Web Worker (offline bounce).
 
 ## Entry Points
@@ -11,6 +11,7 @@ Pure Rust DSP core with zero external crate dependencies (native-testable, WASM 
 - `src/types.rs` — `Samples`, `Hz`, `Db`, `LinearGain`, `Pan`.
 - `src/air.rs` — zero-alloc Fresh Air-style `FreshAirExciter` (dynamic Mid/High Air HF excitation, 2x-oversampled harmonics, output trim).
 - `src/comp.rs` — zero-alloc CLA-2A-style `OptoCompressor` (two-stage T4B optical cell, R37 HF sidechain, tube analog, VU metering).
+- `src/deesser.rs` — zero-alloc FabFilter Pro-DS-style `DeEsser` (Single Vocal / Allround detection, LR4 Split-Band / Wideband, 5 ms lookahead, sidechain audition).
 - `src/eq.rs` — 8-band zero-alloc Cytomic TPT SVF `ParametricEq` (12/24 dB/oct cuts, Bell, Shelves, Notch, BandPass).
 - `src/fft.rs` — zero-alloc 2048-pt radix-2 FFT Pre/Post `SpectrumAnalyzer` (`128` log bins, `20 Hz..20 kHz`).
 - `src/limiter.rs` — zero-alloc 1.5 ms lookahead 4× intersample `TruePeakLimiter` with auto/manual release and ITU-R BS.1770 K-weighted Momentary & Short-Term LUFS metering.

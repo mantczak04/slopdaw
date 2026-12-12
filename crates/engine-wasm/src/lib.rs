@@ -1,8 +1,8 @@
 use core::cell::UnsafeCell;
 use slopdaw_dsp::{
-    ANALYZER_TARGET_NONE, AnalogMode, AnalyzerTarget, Clip, CompMode, Db, Engine, EqFilterType,
-    EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS, MONITOR_TRACK_NONE, Pan,
-    SPECTRUM_BINS, Samples, TuneInputType,
+    ANALYZER_TARGET_NONE, AnalogMode, AnalyzerTarget, Clip, CompMode, Db, DeEsserBandMode,
+    DeEsserMode, Engine, EqFilterType, EqSlope, Hz, MASTER_TARGET_ID, MAX_BLOCK_SIZE, MAX_TRACKS,
+    MONITOR_TRACK_NONE, Pan, SPECTRUM_BINS, Samples, TuneInputType,
 };
 
 pub const TELEMETRY_HEADER: usize = 7;
@@ -23,8 +23,12 @@ pub const LIMITER_TELEMETRY_STRIDE: usize = 4;
 pub const LIMITER_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
 pub const TELEMETRY_LIMITER_OFFSET: usize =
     TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
-pub const TELEMETRY_LEN: usize =
+pub const DEESSER_TELEMETRY_STRIDE: usize = 4;
+pub const DEESSER_TELEMETRY_TARGETS: usize = MAX_TRACKS + 1;
+pub const TELEMETRY_DEESSER_OFFSET: usize =
     TELEMETRY_LIMITER_OFFSET + LIMITER_TELEMETRY_TARGETS * LIMITER_TELEMETRY_STRIDE;
+pub const TELEMETRY_LEN: usize =
+    TELEMETRY_DEESSER_OFFSET + DEESSER_TELEMETRY_TARGETS * DEESSER_TELEMETRY_STRIDE;
 
 struct WasmState {
     engine: Option<Engine>,
@@ -444,6 +448,36 @@ pub extern "C" fn engine_set_limiter_params(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_set_deesser_params(
+    target_id: u32,
+    enabled: u32,
+    mode: u32,
+    band_mode: u32,
+    threshold_db: f32,
+    range_db: f32,
+    min_freq_hz: f32,
+    max_freq_hz: f32,
+    lookahead: u32,
+    audition: u32,
+) {
+    if let Some(engine) = state_mut().engine.as_mut() {
+        engine.set_deesser_params(
+            target_id as usize,
+            enabled != 0,
+            DeEsserMode::from_u32(mode),
+            DeEsserBandMode::from_u32(band_mode),
+            threshold_db,
+            range_db,
+            min_freq_hz,
+            max_freq_hz,
+            lookahead != 0,
+            audition != 0,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn engine_set_fx_order(target_id: u32, packed_lo: u32, packed_hi: u32) {
     if let Some(engine) = state_mut().engine.as_mut() {
         engine.set_fx_order_packed(target_id as usize, packed_lo, packed_hi);
@@ -548,4 +582,17 @@ pub extern "C" fn engine_process(num_samples: usize) {
     s.telemetry[ml_base + 1] = engine.master_limiter.out_tp_db;
     s.telemetry[ml_base + 2] = engine.master_limiter.lufs_momentary;
     s.telemetry[ml_base + 3] = engine.master_limiter.lufs_short_term;
+
+    for (i, track) in engine.tracks.iter().enumerate() {
+        let base = TELEMETRY_DEESSER_OFFSET + i * DEESSER_TELEMETRY_STRIDE;
+        s.telemetry[base] = track.deesser.in_level_db;
+        s.telemetry[base + 1] = track.deesser.sc_level_db;
+        s.telemetry[base + 2] = track.deesser.gr_db;
+        s.telemetry[base + 3] = track.deesser.sib_activity;
+    }
+    let md_base = TELEMETRY_DEESSER_OFFSET + MASTER_TARGET_ID * DEESSER_TELEMETRY_STRIDE;
+    s.telemetry[md_base] = engine.master_deesser.in_level_db;
+    s.telemetry[md_base + 1] = engine.master_deesser.sc_level_db;
+    s.telemetry[md_base + 2] = engine.master_deesser.gr_db;
+    s.telemetry[md_base + 3] = engine.master_deesser.sib_activity;
 }

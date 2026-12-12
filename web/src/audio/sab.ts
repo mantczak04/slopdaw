@@ -18,7 +18,10 @@ export const TELEMETRY_TUNE_OFFSET = TELEMETRY_AIR_OFFSET + AIR_TELEMETRY_TARGET
 export const LIMITER_TELEMETRY_STRIDE = 4;
 export const LIMITER_TELEMETRY_TARGETS = MAX_TRACKS + 1;
 export const TELEMETRY_LIMITER_OFFSET = TELEMETRY_TUNE_OFFSET + TUNE_TELEMETRY_TARGETS * TUNE_TELEMETRY_STRIDE;
-export const WASM_TELEMETRY_LEN = TELEMETRY_LIMITER_OFFSET + LIMITER_TELEMETRY_TARGETS * LIMITER_TELEMETRY_STRIDE;
+export const DEESSER_TELEMETRY_STRIDE = 4;
+export const DEESSER_TELEMETRY_TARGETS = MAX_TRACKS + 1;
+export const TELEMETRY_DEESSER_OFFSET = TELEMETRY_LIMITER_OFFSET + LIMITER_TELEMETRY_TARGETS * LIMITER_TELEMETRY_STRIDE;
+export const WASM_TELEMETRY_LEN = TELEMETRY_DEESSER_OFFSET + DEESSER_TELEMETRY_TARGETS * DEESSER_TELEMETRY_STRIDE;
 export const TELEMETRY_MIC_OFFSET = WASM_TELEMETRY_LEN;
 export const TELEMETRY_LEN = TELEMETRY_MIC_OFFSET + 3; // [micPeakL, micPeakR, micClipped]
 
@@ -56,6 +59,7 @@ export const enum CmdKind {
   SetAirParams = 23,
   SetTuneParams = 24,
   SetLimiterParams = 25,
+  SetDeEsserParams = 26,
 }
 
 export function createCommandRingBuffer(): SharedArrayBuffer {
@@ -151,6 +155,26 @@ export function readTelemetryLimiterLufsM(view: Float32Array, targetId: number):
 export function readTelemetryLimiterLufsS(view: Float32Array, targetId: number): number {
   const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
   return view[TELEMETRY_LIMITER_OFFSET + idx * LIMITER_TELEMETRY_STRIDE + 3] ?? -60;
+}
+
+export function readTelemetryDeEsserInDb(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_DEESSER_OFFSET + idx * DEESSER_TELEMETRY_STRIDE] ?? -60;
+}
+
+export function readTelemetryDeEsserScDb(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_DEESSER_OFFSET + idx * DEESSER_TELEMETRY_STRIDE + 1] ?? -60;
+}
+
+export function readTelemetryDeEsserGr(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_DEESSER_OFFSET + idx * DEESSER_TELEMETRY_STRIDE + 2] ?? 0;
+}
+
+export function readTelemetryDeEsserSib(view: Float32Array, targetId: number): number {
+  const idx = Math.max(0, Math.min(MASTER_TRACK_ID, targetId >>> 0));
+  return view[TELEMETRY_DEESSER_OFFSET + idx * DEESSER_TELEMETRY_STRIDE + 3] ?? 0;
 }
 
 export function readTelemetryMicPeakL(view: Float32Array): number {
@@ -450,6 +474,33 @@ export class CommandRingWriter {
       f[b + 4] = ceilingDb;
       f[b + 5] = releaseMs;
       u[b + 6] = autoRelease ? 1 : 0;
+    });
+  }
+
+  setDeEsserParams(
+    targetId: number,
+    enabled: boolean,
+    mode: number,
+    bandMode: number,
+    thresholdDb: number,
+    rangeDb: number,
+    minFreqHz: number,
+    maxFreqHz: number,
+    lookahead: boolean,
+    audition: boolean,
+  ): void {
+    this.push((b, u, f) => {
+      u[b] = CmdKind.SetDeEsserParams;
+      u[b + 1] = targetId >>> 0;
+      u[b + 2] = enabled ? 1 : 0;
+      u[b + 3] = mode >>> 0;
+      u[b + 4] = bandMode >>> 0;
+      f[b + 5] = thresholdDb;
+      f[b + 6] = rangeDb;
+      f[b + 7] = minFreqHz;
+      f[b + 8] = maxFreqHz;
+      u[b + 9] = lookahead ? 1 : 0;
+      u[b + 10] = audition ? 1 : 0;
     });
   }
 

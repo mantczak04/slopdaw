@@ -86,6 +86,18 @@ interface EngineWasmExports {
     releaseMs: number,
     autoRelease: number,
   ): void;
+  engine_set_deesser_params(
+    targetId: number,
+    enabled: number,
+    mode: number,
+    bandMode: number,
+    thresholdDb: number,
+    rangeDb: number,
+    minFreqHz: number,
+    maxFreqHz: number,
+    lookahead: number,
+    audition: number,
+  ): void;
   engine_set_air_params(
     targetId: number,
     enabled: number,
@@ -297,6 +309,20 @@ class SlopdawWorkletProcessor extends AudioWorkletProcessor {
           f[b + 4] ?? -1,
           f[b + 5] ?? 80,
           u[b + 6] ?? 1,
+        );
+        break;
+      case CmdKind.SetDeEsserParams:
+        w.engine_set_deesser_params(
+          u[b + 1] ?? 0,
+          u[b + 2] ?? 0,
+          u[b + 3] ?? 0,
+          u[b + 4] ?? 0,
+          f[b + 5] ?? -22,
+          f[b + 6] ?? 8,
+          f[b + 7] ?? 4500,
+          f[b + 8] ?? 11500,
+          u[b + 9] ?? 1,
+          u[b + 10] ?? 0,
         );
         break;
       case CmdKind.SetAirParams:

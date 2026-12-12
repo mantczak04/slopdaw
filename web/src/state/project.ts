@@ -8,6 +8,12 @@ import {
 } from "../audio/AudioEngineClient";
 import { AIR_PRESETS, createDefaultAirState, type TrackAirState } from "../audio/airPresets";
 import { COMP_PRESETS, createDefaultCompState, type TrackCompState } from "../audio/compPresets";
+import {
+  DEESSER_PRESETS,
+  cloneTrackDeEsser,
+  createDefaultTrackDeEsser,
+  type TrackDeEsserState,
+} from "../audio/deesserPresets";
 import { LIMITER_PRESETS, createDefaultLimiterState, type TrackLimiterState } from "../audio/limiterPresets";
 import {
   buildScaleNoteMask,
@@ -51,7 +57,7 @@ export interface EqBandSelection extends Selectable {
   readonly bandIdx: number;
 }
 
-export type FxPluginId = "tune" | "eq" | "comp" | "air" | "limiter";
+export type FxPluginId = "tune" | "eq" | "deesser" | "comp" | "air" | "limiter";
 
 export interface FxPluginCatalogItem {
   readonly id: FxPluginId;
@@ -63,6 +69,7 @@ export interface FxPluginCatalogItem {
 export const FX_PLUGIN_CATALOG: readonly FxPluginCatalogItem[] = [
   { id: "tune", name: "Auto-Tune", category: "Pitch", description: "Real-Time Vocal Pitch Correction & Formant" },
   { id: "eq", name: "Pro-EQ", category: "EQ", description: "8-Band Parametric EQ & Live FFT" },
+  { id: "deesser", name: "Pro-DS De-Esser", category: "Dynamics", description: "Intelligent Sibilance Detector & Split-Band De-Esser" },
   { id: "comp", name: "CLA-2A", category: "Dynamics", description: "Optical Leveling Amplifier" },
   { id: "air", name: "Fresh Air", category: "Exciter", description: "Dynamic Mid & High-Frequency Air Exciter" },
   { id: "limiter", name: "True-Peak Limiter", category: "Mastering", description: "Lookahead Brickwall Limiter & LUFS Meter" },
@@ -74,8 +81,9 @@ const FX_CODE: Record<FxPluginId, number> = {
   air: 3,
   tune: 4,
   limiter: 5,
+  deesser: 6,
 };
-const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "comp", "air", "limiter"];
+const FX_DEFAULT_IDS: readonly FxPluginId[] = ["tune", "eq", "deesser", "comp", "air", "limiter"];
 
 function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const ordered: FxPluginId[] = [];
@@ -88,10 +96,10 @@ function packFxOrder(chain: readonly FxPluginId[]): [number, number] {
   const lo =
     ((FX_CODE[ordered[0]!] ?? 4) |
       ((FX_CODE[ordered[1]!] ?? 1) << 8) |
-      ((FX_CODE[ordered[2]!] ?? 2) << 16) |
-      ((FX_CODE[ordered[3]!] ?? 3) << 24)) >>>
+      ((FX_CODE[ordered[2]!] ?? 6) << 16) |
+      ((FX_CODE[ordered[3]!] ?? 2) << 24)) >>>
     0;
-  const hi = (FX_CODE[ordered[4]!] ?? 5) >>> 0;
+  const hi = ((FX_CODE[ordered[4]!] ?? 3) | ((FX_CODE[ordered[5]!] ?? 5) << 8)) >>> 0;
   return [lo, hi];
 }
 
@@ -132,6 +140,7 @@ export interface TrackState {
   air: TrackAirState;
   tune: TrackTuneState;
   limiter: TrackLimiterState;
+  deesser: TrackDeEsserState;
   fxChain: FxPluginId[];
 }
 
@@ -146,6 +155,7 @@ export interface ProjectSnapshot {
   readonly masterAir: TrackAirState;
   readonly masterTune: TrackTuneState;
   readonly masterLimiter: TrackLimiterState;
+  readonly masterDeEsser: TrackDeEsserState;
   readonly masterFxChain: FxPluginId[];
   readonly tracks: TrackState[];
 }
@@ -249,6 +259,7 @@ function cloneTrack(track: TrackState, armedOverride = false): TrackState {
     air: cloneAir(track.air),
     tune: cloneTune(track.tune),
     limiter: cloneLimiter(track.limiter),
+    deesser: cloneTrackDeEsser(track.deesser),
     fxChain: [...track.fxChain],
   };
 }
@@ -319,6 +330,20 @@ function limiterEqual(a: TrackLimiterState, b: TrackLimiterState): boolean {
     a.ceilingDb === b.ceilingDb &&
     a.releaseMs === b.releaseMs &&
     a.autoRelease === b.autoRelease
+  );
+}
+
+function deesserEqual(a: TrackDeEsserState, b: TrackDeEsserState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.mode === b.mode &&
+    a.bandMode === b.bandMode &&
+    a.thresholdDb === b.thresholdDb &&
+    a.rangeDb === b.rangeDb &&
+    a.minFreqHz === b.minFreqHz &&
+    a.maxFreqHz === b.maxFreqHz &&
+    a.lookahead === b.lookahead &&
+    a.audition === b.audition
   );
 }
 
@@ -396,6 +421,7 @@ function createDefaultTracks(): TrackState[] {
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
       limiter: createDefaultLimiterState(),
+      deesser: createDefaultTrackDeEsser(),
       fxChain: [],
     },
     {
@@ -413,6 +439,7 @@ function createDefaultTracks(): TrackState[] {
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
       limiter: createDefaultLimiterState(),
+      deesser: createDefaultTrackDeEsser(),
       fxChain: [],
     },
   ];
@@ -453,6 +480,9 @@ export class ProjectController {
 
   readonly masterLimiter: TrackLimiterState;
   private readonly setMasterLimiter: SetStoreFunction<TrackLimiterState>;
+
+  readonly masterDeEsser: TrackDeEsserState;
+  private readonly setMasterDeEsser: SetStoreFunction<TrackDeEsserState>;
 
   readonly masterFxChain: () => readonly FxPluginId[];
   private readonly setMasterFxChain: (v: readonly FxPluginId[]) => void;
@@ -554,6 +584,10 @@ export class ProjectController {
     const [masterLimiter, setMasterLimiter] = createStore<TrackLimiterState>(createDefaultLimiterState());
     this.masterLimiter = masterLimiter;
     this.setMasterLimiter = setMasterLimiter;
+
+    const [masterDeEsser, setMasterDeEsser] = createStore<TrackDeEsserState>(createDefaultTrackDeEsser());
+    this.masterDeEsser = masterDeEsser;
+    this.setMasterDeEsser = setMasterDeEsser;
 
     const [masterFxChain, setMasterFxChain] = createSignal<readonly FxPluginId[]>([]);
     this.masterFxChain = masterFxChain;
@@ -677,6 +711,7 @@ export class ProjectController {
       masterAir: cloneAir(this.masterAir),
       masterTune: cloneTune(this.masterTune),
       masterLimiter: cloneLimiter(this.masterLimiter),
+      masterDeEsser: cloneTrackDeEsser(this.masterDeEsser),
       masterFxChain: [...this.masterFxChain()],
       tracks: cloneTracks(this.tracks),
     };
@@ -793,9 +828,13 @@ export class ProjectController {
       masterLimiter: parsed.snapshot.masterLimiter
         ? cloneLimiter(parsed.snapshot.masterLimiter)
         : createDefaultLimiterState(),
+      masterDeEsser: parsed.snapshot.masterDeEsser
+        ? cloneTrackDeEsser(parsed.snapshot.masterDeEsser)
+        : createDefaultTrackDeEsser(),
       tracks: parsed.snapshot.tracks.map((t) => ({
         ...t,
         limiter: t.limiter ? cloneLimiter(t.limiter) : createDefaultLimiterState(),
+        deesser: t.deesser ? cloneTrackDeEsser(t.deesser) : createDefaultTrackDeEsser(),
         clips: t.clips
           .filter((c) => loadedAssetIds.has(c.assetId))
           .map((c) => ({
@@ -844,6 +883,7 @@ export class ProjectController {
       masterAir: { ...createDefaultAirState(), enabled: false },
       masterTune: { ...createDefaultTuneState(), enabled: false },
       masterLimiter: createDefaultLimiterState(),
+      masterDeEsser: createDefaultTrackDeEsser(),
       masterFxChain: [],
       tracks: createDefaultTracks(),
     };
@@ -1088,6 +1128,12 @@ export class ProjectController {
     }
   }
 
+  private diffSyncDeEsser(targetId: number, prevDs: TrackDeEsserState, nextDs: TrackDeEsserState): void {
+    if (!deesserEqual(prevDs, nextDs)) {
+      this.syncDeEsserToEngine(targetId, nextDs);
+    }
+  }
+
   private applySnapshot(prev: ProjectSnapshot, next: ProjectSnapshot): void {
     const armedTrackId = this.armedTrack()?.id ?? null;
     const restoredTracks = cloneTracks(next.tracks, armedTrackId);
@@ -1105,6 +1151,7 @@ export class ProjectController {
     this.setMasterAir(reconcile(cloneAir(next.masterAir)));
     this.setMasterTune(reconcile(cloneTune(next.masterTune)));
     this.setMasterLimiter(reconcile(cloneLimiter(next.masterLimiter)));
+    this.setMasterDeEsser(reconcile(cloneTrackDeEsser(next.masterDeEsser)));
     this.setMasterFxChain([...next.masterFxChain]);
     this.setTracks(reconcile(restoredTracks, { key: "id" }));
 
@@ -1152,6 +1199,7 @@ export class ProjectController {
     this.diffSyncAir(MASTER_TRACK_ID, prev.masterAir, next.masterAir);
     this.diffSyncTune(MASTER_TRACK_ID, prev.masterTune, next.masterTune);
     this.diffSyncLimiter(MASTER_TRACK_ID, prev.masterLimiter, next.masterLimiter);
+    this.diffSyncDeEsser(MASTER_TRACK_ID, prev.masterDeEsser, next.masterDeEsser);
     const [prevMasterLo, prevMasterHi] = packFxOrder(prev.masterFxChain);
     const [nextMasterLo, nextMasterHi] = packFxOrder(next.masterFxChain);
     if (prevMasterLo !== nextMasterLo || prevMasterHi !== nextMasterHi) {
@@ -1178,6 +1226,7 @@ export class ProjectController {
         this.syncAirToEngine(nextTrack.id, nextTrack.air);
         this.syncTuneToEngine(nextTrack.id, nextTrack.tune);
         this.syncLimiterToEngine(nextTrack.id, nextTrack.limiter);
+        this.syncDeEsserToEngine(nextTrack.id, nextTrack.deesser);
         const [lo, hi] = packFxOrder(nextTrack.fxChain);
         c.setFxOrder(nextTrack.id, lo, hi);
         for (const clip of nextTrack.clips) {
@@ -1206,6 +1255,7 @@ export class ProjectController {
       this.diffSyncAir(nextTrack.id, prevTrack.air, nextTrack.air);
       this.diffSyncTune(nextTrack.id, prevTrack.tune, nextTrack.tune);
       this.diffSyncLimiter(nextTrack.id, prevTrack.limiter, nextTrack.limiter);
+      this.diffSyncDeEsser(nextTrack.id, prevTrack.deesser, nextTrack.deesser);
       const [prevLo, prevHi] = packFxOrder(prevTrack.fxChain);
       const [nextLo, nextHi] = packFxOrder(nextTrack.fxChain);
       if (prevLo !== nextLo || prevHi !== nextHi) {
@@ -1315,6 +1365,21 @@ export class ProjectController {
     );
   }
 
+  private syncDeEsserToEngine(targetId: number, ds: TrackDeEsserState): void {
+    this.audio.commands.setDeEsserParams(
+      targetId,
+      ds.enabled,
+      ds.mode,
+      ds.bandMode,
+      ds.thresholdDb,
+      ds.rangeDb,
+      ds.minFreqHz,
+      ds.maxFreqHz,
+      ds.lookahead,
+      ds.audition,
+    );
+  }
+
   private syncAllToEngine(): void {
     const c = this.audio.commands;
     c.setBpm(this.bpm());
@@ -1326,6 +1391,7 @@ export class ProjectController {
     this.syncAirToEngine(MASTER_TRACK_ID, this.masterAir);
     this.syncTuneToEngine(MASTER_TRACK_ID, this.masterTune);
     this.syncLimiterToEngine(MASTER_TRACK_ID, this.masterLimiter);
+    this.syncDeEsserToEngine(MASTER_TRACK_ID, this.masterDeEsser);
     const [mLo, mHi] = packFxOrder(this.masterFxChain());
     c.setFxOrder(MASTER_TRACK_ID, mLo, mHi);
     for (const t of this.tracks) {
@@ -1339,6 +1405,7 @@ export class ProjectController {
       this.syncAirToEngine(t.id, t.air);
       this.syncTuneToEngine(t.id, t.tune);
       this.syncLimiterToEngine(t.id, t.limiter);
+      this.syncDeEsserToEngine(t.id, t.deesser);
       const [tLo, tHi] = packFxOrder(t.fxChain);
       c.setFxOrder(t.id, tLo, tHi);
       for (const clip of t.clips) {
@@ -1658,6 +1725,7 @@ export class ProjectController {
       air: { ...createDefaultAirState(), enabled: false },
       tune: { ...createDefaultTuneState(), enabled: false },
       limiter: createDefaultLimiterState(),
+      deesser: createDefaultTrackDeEsser(),
       fxChain: [],
     };
     this.setTracks(this.tracks.length, track);
@@ -1669,6 +1737,7 @@ export class ProjectController {
     this.syncAirToEngine(id, track.air);
     this.syncTuneToEngine(id, track.tune);
     this.syncLimiterToEngine(id, track.limiter);
+    this.syncDeEsserToEngine(id, track.deesser);
     const [lo, hi] = packFxOrder(track.fxChain);
     this.audio.commands.setFxOrder(id, lo, hi);
     return id;
@@ -1809,6 +1878,7 @@ export class ProjectController {
     if (pluginId === "comp") return this.getCompState(targetId)?.enabled ?? false;
     if (pluginId === "air") return this.getAirState(targetId)?.enabled ?? false;
     if (pluginId === "limiter") return this.getLimiterState(targetId)?.enabled ?? false;
+    if (pluginId === "deesser") return this.getDeEsserState(targetId)?.enabled ?? false;
     return this.getTuneState(targetId)?.enabled ?? false;
   }
 
@@ -1822,6 +1892,8 @@ export class ProjectController {
       this.setAirParams(targetId, { enabled: next });
     } else if (pluginId === "limiter") {
       this.setLimiterParams(targetId, { enabled: next });
+    } else if (pluginId === "deesser") {
+      this.setDeEsserParams(targetId, { enabled: next });
     } else {
       this.setTuneParams(targetId, { enabled: next });
     }
@@ -1852,6 +1924,11 @@ export class ProjectController {
     return this.tracks.find((t) => t.id === targetId)?.limiter;
   }
 
+  getDeEsserState(targetId: number): TrackDeEsserState | undefined {
+    if (targetId === MASTER_TRACK_ID) return this.masterDeEsser;
+    return this.tracks.find((t) => t.id === targetId)?.deesser;
+  }
+
   getFxChain(targetId: number): readonly FxPluginId[] {
     if (targetId === MASTER_TRACK_ID) return this.masterFxChain();
     return this.tracks.find((t) => t.id === targetId)?.fxChain ?? [];
@@ -1864,6 +1941,7 @@ export class ProjectController {
     air: TrackAirState,
     tune: TrackTuneState,
     limiter?: TrackLimiterState,
+    deesser?: TrackDeEsserState,
   ): boolean {
     return chain.some((p) =>
       p === "eq"
@@ -1874,7 +1952,9 @@ export class ProjectController {
             ? air.enabled
             : p === "limiter"
               ? (limiter?.enabled ?? false)
-              : tune.enabled,
+              : p === "deesser"
+                ? (deesser?.enabled ?? false)
+                : tune.enabled,
     );
   }
 
@@ -1981,6 +2061,16 @@ export class ProjectController {
     this.syncLimiterToEngine(targetId, fresh);
   }
 
+  private resetDeEsserState(targetId: number, enabled: boolean): void {
+    const fresh = { ...createDefaultTrackDeEsser(), enabled };
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterDeEsser(fresh);
+    } else {
+      this.setTracks((t) => t.id === targetId, "deesser", fresh);
+    }
+    this.syncDeEsserToEngine(targetId, fresh);
+  }
+
   addFxPlugin(targetId: number, pluginId: FxPluginId): boolean {
     const chain = this.getFxChain(targetId);
     if (chain.includes(pluginId)) return false;
@@ -1996,6 +2086,8 @@ export class ProjectController {
         this.resetAirState(targetId, true);
       } else if (pluginId === "limiter") {
         this.resetLimiterState(targetId, true);
+      } else if (pluginId === "deesser") {
+        this.resetDeEsserState(targetId, true);
       } else {
         this.resetTuneState(targetId, true);
       }
@@ -2020,6 +2112,8 @@ export class ProjectController {
         this.resetAirState(targetId, false);
       } else if (pluginId === "limiter") {
         this.resetLimiterState(targetId, false);
+      } else if (pluginId === "deesser") {
+        this.resetDeEsserState(targetId, false);
       } else {
         this.resetTuneState(targetId, false);
       }
@@ -2114,6 +2208,48 @@ export class ProjectController {
     if (!preset) return;
     this.runHistoryTx(`Limiter Preset: ${preset.name}`, () => {
       this.setLimiterParams(targetId, { enabled: true, ...preset.state });
+    });
+  }
+
+  setDeEsserParams(targetId: number, patch: Partial<TrackDeEsserState>): void {
+    const cur = this.getDeEsserState(targetId);
+    if (!cur) return;
+    const minFreq = Math.max(2000, Math.min(14000, Math.round(patch.minFreqHz ?? cur.minFreqHz)));
+    const maxFreq = Math.max(minFreq + 500, Math.min(18000, Math.round(patch.maxFreqHz ?? cur.maxFreqHz)));
+    const next: TrackDeEsserState = {
+      enabled: patch.enabled ?? cur.enabled,
+      mode: patch.mode ?? cur.mode,
+      bandMode: patch.bandMode ?? cur.bandMode,
+      thresholdDb: Math.max(-48, Math.min(0, Math.round((patch.thresholdDb ?? cur.thresholdDb) * 10) / 10)),
+      rangeDb: Math.max(0, Math.min(24, Math.round((patch.rangeDb ?? cur.rangeDb) * 10) / 10)),
+      minFreqHz: minFreq,
+      maxFreqHz: maxFreq,
+      lookahead: patch.lookahead ?? cur.lookahead,
+      audition: patch.audition ?? cur.audition,
+    };
+    if (deesserEqual(cur, next)) return;
+
+    const discrete =
+      next.enabled !== cur.enabled ||
+      next.mode !== cur.mode ||
+      next.bandMode !== cur.bandMode ||
+      next.lookahead !== cur.lookahead ||
+      next.audition !== cur.audition;
+    this.recordUndo("Adjust Pro-DS De-Esser", discrete ? undefined : `deesser:${targetId}`);
+
+    if (targetId === MASTER_TRACK_ID) {
+      this.setMasterDeEsser(next);
+    } else {
+      this.setTracks((t) => t.id === targetId, "deesser", next);
+    }
+    this.syncDeEsserToEngine(targetId, next);
+  }
+
+  applyDeEsserPreset(targetId: number, presetName: string): void {
+    const preset = DEESSER_PRESETS.find((p) => p.name === presetName);
+    if (!preset) return;
+    this.runHistoryTx(`De-Esser Preset: ${preset.name}`, () => {
+      this.setDeEsserParams(targetId, { enabled: true, audition: false, ...preset.state });
     });
   }
 

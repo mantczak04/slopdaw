@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { AIR_PRESETS } from "../audio/airPresets";
 import { COMP_PRESETS } from "../audio/compPresets";
+import { DEESSER_PRESETS } from "../audio/deesserPresets";
 import { EQ_PRESETS } from "../audio/eqMath";
 import { LIMITER_PRESETS } from "../audio/limiterPresets";
 import { MASTER_TRACK_ID } from "../audio/sab";
@@ -9,6 +10,7 @@ import type { AnalyzerMode } from "../render/EqRenderer";
 import { FX_PLUGIN_CATALOG, type FxPluginId, type ProjectController } from "../state/project";
 import { AutoTuneView } from "./AutoTuneView";
 import { Cla2aView } from "./Cla2aView";
+import { DeEsserView } from "./DeEsserView";
 import { FreshAirView } from "./FreshAirView";
 import { LimiterView } from "./LimiterView";
 import { ProEqView } from "./ProEqView";
@@ -121,6 +123,7 @@ export function FxPanel(props: FxPanelProps) {
         air: props.project.masterAir,
         tune: props.project.masterTune,
         limiter: props.project.masterLimiter,
+        deesser: props.project.masterDeEsser,
         fxChain: props.project.masterFxChain(),
       };
     }
@@ -133,6 +136,7 @@ export function FxPanel(props: FxPanelProps) {
       air: track?.air ?? props.project.masterAir,
       tune: track?.tune ?? props.project.masterTune,
       limiter: track?.limiter ?? props.project.masterLimiter,
+      deesser: track?.deesser ?? props.project.masterDeEsser,
       fxChain: track?.fxChain ?? [],
     };
   };
@@ -358,7 +362,7 @@ export function FxPanel(props: FxPanelProps) {
             fallback={
               <div class="fx-empty-pane">
                 <strong>No FX plugins loaded on {targetMeta().name}</strong>
-                <span>Click "+ Add Plugin" on the left to insert Auto-Tune, Pro-EQ, CLA-2A, Fresh Air, or True-Peak Limiter.</span>
+                <span>Click "+ Add Plugin" on the left to insert Auto-Tune, Pro-EQ, Pro-DS De-Esser, CLA-2A, Fresh Air, or True-Peak Limiter.</span>
               </div>
             }
           >
@@ -557,6 +561,33 @@ export function FxPanel(props: FxPanelProps) {
                           Slot {slotNum()} of {targetMeta().fxChain.length}
                         </span>
                       </Match>
+
+                      <Match when={pluginId() === "deesser"}>
+                        <select
+                          class="fx-select"
+                          aria-label="De-Esser Preset"
+                          value=""
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            if (val) {
+                              props.project.applyDeEsserPreset(props.targetId, val);
+                              e.currentTarget.value = "";
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        >
+                          <option value="" disabled>
+                            Presets...
+                          </option>
+                          <For each={DEESSER_PRESETS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
+                        </select>
+
+                        <div class="spacer" />
+
+                        <span class="fx-slot-badge">
+                          Slot {slotNum()} of {targetMeta().fxChain.length}
+                        </span>
+                      </Match>
                     </Switch>
                   </header>
 
@@ -600,6 +631,14 @@ export function FxPanel(props: FxPanelProps) {
                         project={props.project}
                         targetId={props.targetId}
                         limiter={targetMeta().limiter}
+                        onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
+                      />
+                    </Match>
+                    <Match when={pluginId() === "deesser"}>
+                      <DeEsserView
+                        project={props.project}
+                        targetId={props.targetId}
+                        deesser={targetMeta().deesser}
                         onRegisterRenderTick={(tick) => props.onRegisterRenderTick(props.targetId, tick)}
                       />
                     </Match>
