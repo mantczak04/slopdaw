@@ -14,6 +14,7 @@ export interface LoadedOpfsProject {
 
 type WorkerOutMsg =
   | { type: "ack"; reqId: number; ok: boolean; available: boolean }
+  | { type: "assetsLoaded"; reqId: number; available: boolean; assets: StoredAssetPcm[] }
   | { type: "loaded"; reqId: number; available: boolean; json: string | null; assets: StoredAssetPcm[] };
 
 export class ProjectStorageClient {
@@ -70,6 +71,20 @@ export class ProjectStorageClient {
     await this.request((w, reqId) => {
       w.postMessage({ type: "deleteAsset", reqId, assetId });
     });
+  }
+
+  async loadAssets(
+    assets: readonly { id: number; lengthSamples: number }[],
+  ): Promise<{ available: boolean; assets: readonly StoredAssetPcm[] }> {
+    const res = await this.request<{
+      type: "assetsLoaded";
+      reqId: number;
+      available: boolean;
+      assets: StoredAssetPcm[];
+    }>((w, reqId) => {
+      w.postMessage({ type: "loadAssets", reqId, assets });
+    });
+    return { available: res.available, assets: res.assets };
   }
 
   async loadProject(): Promise<LoadedOpfsProject> {

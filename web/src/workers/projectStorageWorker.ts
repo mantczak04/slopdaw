@@ -19,6 +19,7 @@ type StorageInMsg =
   | { type: "saveProject"; reqId: number; json: string }
   | { type: "saveAsset"; reqId: number; assetId: number; left: Float32Array; right: Float32Array }
   | { type: "deleteAsset"; reqId: number; assetId: number }
+  | { type: "loadAssets"; reqId: number; assets: { id: number; lengthSamples: number }[] }
   | { type: "loadProject"; reqId: number }
   | { type: "clearProject"; reqId: number };
 
@@ -146,6 +147,46 @@ async function handleDeleteAsset(reqId: number, assetId: number): Promise<void> 
   self.postMessage({ type: "ack", reqId, ok: true, available: true });
 }
 
+async function readAssetPcmList(
+  assetsDir: FileSystemDirectoryHandle,
+  assetMeta: readonly { id: number; lengthSamples: number }[],
+): Promise<{ assets: LoadedAssetPcm[]; transfers: Transferable[] }> {
+  const assets: LoadedAssetPcm[] = [];
+  const transfers: Transferable[] = [];
+  for (const meta of assetMeta) {
+    if (typeof meta.id !== "number" || typeof meta.lengthSamples !== "number" || meta.lengthSamples <= 0) {
+      continue;
+    }
+    const raw = await readBytes(assetsDir, `asset-${meta.id}.f32`);
+    const expectedBytes = meta.lengthSamples * 8;
+    if (!raw || raw.byteLength < expectedBytes) continue;
+    const left = new Float32Array(meta.lengthSamples);
+    const right = new Float32Array(meta.lengthSamples);
+    new Uint8Array(left.buffer).set(raw.subarray(0, meta.lengthSamples * 4));
+    new Uint8Array(right.buffer).set(raw.subarray(meta.lengthSamples * 4, expectedBytes));
+    assets.push({ id: meta.id, left, right });
+    transfers.push(left.buffer, right.buffer);
+  }
+  return { assets, transfers };
+}
+
+async function handleLoadAssets(
+  reqId: number,
+  assetMeta: readonly { id: number; lengthSamples: number }[],
+): Promise<void> {
+  const dirs = await getDirs();
+  if (!dirs) {
+    self.postMessage({ type: "assetsLoaded", reqId, available: false, assets: [] });
+    return;
+  }
+  try {
+    const { assets, transfers } = await readAssetPcmList(dirs.assetsDir, assetMeta);
+    self.postMessage({ type: "assetsLoaded", reqId, available: true, assets }, { transfer: transfers });
+  } catch {
+    self.postMessage({ type: "assetsLoaded", reqId, available: true, assets: [] });
+  }
+}
+
 async function handleLoadProject(reqId: number): Promise<void> {
   const dirs = await getDirs();
   if (!dirs) {
@@ -161,24 +202,7 @@ async function handleLoadProject(reqId: number): Promise<void> {
     const json = decoder.decode(jsonBytes);
     const parsed = JSON.parse(json) as { assets?: { id: number; lengthSamples: number }[] };
     const assetMeta = Array.isArray(parsed.assets) ? parsed.assets : [];
-
-    const assets: LoadedAssetPcm[] = [];
-    const transfers: Transferable[] = [];
-    for (const meta of assetMeta) {
-      if (typeof meta.id !== "number" || typeof meta.lengthSamples !== "number" || meta.lengthSamples <= 0) {
-        continue;
-      }
-      const raw = await readBytes(dirs.assetsDir, `asset-${meta.id}.f32`);
-      const expectedBytes = meta.lengthSamples * 8;
-      if (!raw || raw.byteLength < expectedBytes) continue;
-      const left = new Float32Array(meta.lengthSamples);
-      const right = new Float32Array(meta.lengthSamples);
-      new Uint8Array(left.buffer).set(raw.subarray(0, meta.lengthSamples * 4));
-      new Uint8Array(right.buffer).set(raw.subarray(meta.lengthSamples * 4, expectedBytes));
-      assets.push({ id: meta.id, left, right });
-      transfers.push(left.buffer, right.buffer);
-    }
-
+    const { assets, transfers } = await readAssetPcmList(dirs.assetsDir, assetMeta);
     self.postMessage({ type: "loaded", reqId, available: true, json, assets }, { transfer: transfers });
   } catch {
     self.postMessage({ type: "loaded", reqId, available: true, json: null, assets: [] });
@@ -231,6 +255,9 @@ self.onmessage = (ev: MessageEvent<StorageInMsg>) => {
         break;
       case "deleteAsset":
         await handleDeleteAsset(msg.reqId, msg.assetId);
+        break;
+      case "loadAssets":
+        await handleLoadAssets(msg.reqId, msg.assets);
         break;
       case "loadProject":
         await handleLoadProject(msg.reqId);

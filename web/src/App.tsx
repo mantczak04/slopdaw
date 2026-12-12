@@ -12,6 +12,7 @@ import {
 } from "./audio/sab";
 import { TimelineRenderer, TRACK_HEIGHT_PX } from "./render/TimelineRenderer";
 import { ProjectController, type ClipState } from "./state/project";
+import { ExportModal } from "./ui/ExportModal";
 import { FxPanel } from "./ui/FxPanel";
 import {
   MixerConsole,
@@ -71,6 +72,7 @@ export default function App() {
   const [scrollSamples, setScrollSamples] = createSignal(0);
   const [samplesPerPixel, setSamplesPerPixel] = createSignal(600);
   const [mixerOpen, setMixerOpen] = createSignal(true);
+  const [exportOpen, setExportOpen] = createSignal(false);
   const [rendererBackend, setRendererBackend] = createSignal<string>("Init...");
   const [draggingFiles, setDraggingFiles] = createSignal(false);
   const [rulerWidth, setRulerWidth] = createSignal(900);
@@ -393,6 +395,12 @@ export default function App() {
           }
           return;
         }
+        if (keyLower === "e") {
+          if (isTextEditingTarget(e.target)) return;
+          e.preventDefault();
+          setExportOpen((v) => !v);
+          return;
+        }
       }
 
       if (
@@ -433,7 +441,9 @@ export default function App() {
           setClipMenu(null);
         }
       } else if (e.key === "Escape") {
-        if (clipMenu()) {
+        if (exportOpen()) {
+          setExportOpen(false);
+        } else if (clipMenu()) {
           setClipMenu(null);
         } else if (project.focusedFxTarget() !== null) {
           project.closeFx();
@@ -696,6 +706,13 @@ export default function App() {
             </button>
             <button class="btn subtle" title="Load Built-in Demo Beat" onClick={() => void project.loadDemoBeat()}>
               Demo
+            </button>
+            <button
+              class="btn subtle"
+              title="Export Mixdown to WAV (Ctrl+E)"
+              onClick={() => setExportOpen(true)}
+            >
+              Export
             </button>
             <button
               class="btn subtle"
@@ -1313,6 +1330,10 @@ export default function App() {
             </div>
           );
         }}
+      </Show>
+
+      <Show when={exportOpen()}>
+        <ExportModal project={project} onClose={() => setExportOpen(false)} />
       </Show>
 
       <footer class="status-bar">

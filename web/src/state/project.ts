@@ -30,7 +30,10 @@ import {
 } from "../audio/eqMath";
 import { buildPeakPyramid } from "../audio/peaks";
 import { ANALYZER_NONE, MASTER_TRACK_ID, MAX_TRACKS, MONITOR_TRACK_NONE, readTelemetryPlayhead } from "../audio/sab";
+import type { WavBitDepth } from "../audio/wavEncode";
 import type { LiveRecordingPreview } from "../render/TimelineRenderer";
+import RenderWorker from "../workers/renderWorker?worker";
+import type { OfflineRenderRequest } from "../workers/renderWorker";
 import { HistoryManager } from "./history";
 import { SelectionManager, type Selectable } from "./selection";
 import { ProjectStorageClient } from "./storage";
@@ -317,6 +320,23 @@ const TRACK_COLORS = [
 
 export type AutosaveStatus = "idle" | "saving" | "saved" | "unavailable";
 
+export type BounceRange = "project" | "loop";
+
+export interface BounceOptions {
+  readonly bitDepth: WavBitDepth;
+  readonly range: BounceRange;
+  readonly normalize: boolean;
+  readonly onProgress?: (progress: number) => void;
+}
+
+export interface BounceResult {
+  readonly wavBuffer: ArrayBuffer;
+  readonly peakDb: number;
+  readonly durationSec: number;
+  readonly renderMs: number;
+  readonly realtimeFactor: number;
+}
+
 interface SerializedAssetMeta {
   readonly id: number;
   readonly name: string;
@@ -374,6 +394,7 @@ export class ProjectController {
   readonly assets = new Map<number, DecodedAsset>();
   private readonly storage = new ProjectStorageClient();
   private readonly pendingRestoredPcm = new Map<number, { left: Float32Array; right: Float32Array }>();
+  private readonly fallbackPcm = new Map<number, { left: Float32Array; right: Float32Array }>();
   private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
   private opfsAvailable = true;
 
@@ -586,8 +607,11 @@ export class ProjectController {
     this.setAutosaveStatus = setAutosaveStatus;
 
     this.audio.onAssetPcm = (assetId, left, right) => {
-      if (!this.opfsAvailable) return;
-      void this.storage.saveAsset(assetId, left, right);
+      if (this.opfsAvailable) {
+        void this.storage.saveAsset(assetId, left, right);
+      } else {
+        this.fallbackPcm.set(assetId, { left: new Float32Array(left), right: new Float32Array(right) });
+      }
     };
 
     this.selection = new SelectionManager<ProjectSelection>({
@@ -791,6 +815,7 @@ export class ProjectController {
       this.audio.freeAsset(assetId);
     }
     this.pendingRestoredPcm.clear();
+    this.fallbackPcm.clear();
     this.audio.resetAssetIds();
     this.nextClipId = 1;
     this.nextTakeId = 1;
@@ -800,6 +825,125 @@ export class ProjectController {
       this.setAutosaveStatus("idle");
     }
     this.setStatusText("Started new project");
+  }
+
+  getProjectEndSample(): number {
+    let maxEnd = 0;
+    for (const track of this.tracks) {
+      for (const clip of track.clips) {
+        const end = clip.startSample + clip.lengthSamples;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    return maxEnd;
+  }
+
+  async bounceWav(options: BounceOptions): Promise<BounceResult> {
+    const snapshot = this.captureSnapshot();
+    const sr = this.audio.sampleRate;
+    const startSample = options.range === "loop" ? snapshot.loopStartSample : 0;
+    const rawEnd =
+      options.range === "loop"
+        ? snapshot.loopEndSample
+        : this.getProjectEndSample() + Math.round(sr * 0.5); // 0.5s tail for FX decay
+    const endSample = Math.max(startSample, rawEnd);
+    if (endSample <= startSample) {
+      throw new Error("Nothing to export — add audio clips or set a valid loop region");
+    }
+
+    const usedIds = new Set<number>();
+    for (const track of snapshot.tracks) {
+      for (const clip of track.clips) {
+        usedIds.add(clip.assetId);
+      }
+    }
+
+    const assetPcm: { id: number; left: Float32Array; right: Float32Array }[] = [];
+    const opfsToLoad: { id: number; lengthSamples: number }[] = [];
+    for (const id of usedIds) {
+      const pending = this.pendingRestoredPcm.get(id);
+      if (pending) {
+        assetPcm.push({ id, left: new Float32Array(pending.left), right: new Float32Array(pending.right) });
+        continue;
+      }
+      const fb = this.fallbackPcm.get(id);
+      if (fb) {
+        assetPcm.push({ id, left: new Float32Array(fb.left), right: new Float32Array(fb.right) });
+        continue;
+      }
+      const meta = this.assets.get(id);
+      if (meta) {
+        opfsToLoad.push({ id: meta.id, lengthSamples: meta.lengthSamples });
+      }
+    }
+
+    if (opfsToLoad.length > 0) {
+      const loaded = await this.storage.loadAssets(opfsToLoad);
+      for (const item of loaded.assets) {
+        assetPcm.push({ id: item.id, left: item.left, right: item.right });
+      }
+    }
+
+    this.setStatusText("Rendering offline WAV mixdown...");
+    const worker = new RenderWorker();
+    const transfers: Transferable[] = [];
+    for (const item of assetPcm) {
+      transfers.push(item.left.buffer, item.right.buffer);
+    }
+
+    return new Promise<BounceResult>((resolve, reject) => {
+      worker.onmessage = (
+        ev: MessageEvent<
+          | { type: "progress"; progress: number }
+          | {
+              type: "done";
+              wavBuffer: ArrayBuffer;
+              peakDb: number;
+              durationSec: number;
+              renderMs: number;
+              realtimeFactor: number;
+            }
+          | { type: "error"; message: string }
+        >,
+      ) => {
+        const msg = ev.data;
+        if (msg.type === "progress") {
+          options.onProgress?.(msg.progress);
+        } else if (msg.type === "done") {
+          worker.terminate();
+          this.setStatusText(
+            `Exported WAV (${msg.realtimeFactor.toFixed(1)}x realtime, peak ${msg.peakDb.toFixed(1)} dBFS)`,
+          );
+          resolve({
+            wavBuffer: msg.wavBuffer,
+            peakDb: msg.peakDb,
+            durationSec: msg.durationSec,
+            renderMs: msg.renderMs,
+            realtimeFactor: msg.realtimeFactor,
+          });
+        } else if (msg.type === "error") {
+          worker.terminate();
+          this.setStatusText(`Export failed: ${msg.message}`);
+          reject(new Error(msg.message));
+        }
+      };
+      worker.onerror = (err) => {
+        worker.terminate();
+        reject(new Error(err.message || "Offline render worker crashed"));
+      };
+
+      const req: OfflineRenderRequest = {
+        type: "render",
+        sampleRate: sr,
+        startSample,
+        endSample,
+        bitDepth: options.bitDepth,
+        normalize: options.normalize,
+        snapshot,
+        assets: assetPcm,
+      };
+      worker.postMessage(req, transfers);
+    });
   }
 
   private gcUnusedAssets(): void {
@@ -820,6 +964,7 @@ export class ProjectController {
       if (!used.has(assetId)) {
         this.assets.delete(assetId);
         this.pendingRestoredPcm.delete(assetId);
+        this.fallbackPcm.delete(assetId);
         this.audio.freeAsset(assetId);
         if (this.opfsAvailable) {
           void this.storage.deleteAsset(assetId);
